@@ -10,15 +10,16 @@ Exports **STL** (printing) and **STEP** (any CAD program).
 ## Install (Fedora)
 
 ```bash
-sudo dnf install python3 git mesa-libGL mesa-libEGL
+sudo dnf install python3.13 git mesa-libGL mesa-libEGL
 git clone https://github.com/specialk777777777/SketchCAD.git
 cd SketchCAD
-python3 -m venv .venv
+python3.13 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 ./sketchcad.sh
 ```
 
-Works with Python 3.10 to 3.14.
+Needs Python 3.10 to 3.14: the CAD kernel (cadquery-ocp) has no builds for newer Python yet.
+If your system `python3` is newer (Fedora 44+ ships 3.15), use `python3.13` as above.
 
 ## How to use it
 
