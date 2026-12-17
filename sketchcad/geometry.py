@@ -13,7 +13,8 @@ Bodies, one per view or loft group, all intersected:
 Every view trims the result to what it shows (views that agree within drawing noise are
 skipped). That makes one step's body. Steps are then added, cut or intersected in order, each
 step's body cached by a fingerprint of its drawings so only edited steps are rebuilt.
-Optionally all edges are rounded at the end.
+Optionally all edges are rounded at the end. Depth maps are projected onto the finished
+model, or (per map) right after their own step.
 """
 from __future__ import annotations
 
@@ -884,7 +885,8 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
     results: list[StepResult] = []
     all_warnings: list[str] = []
     model = None
-    man = None          # mesh model, once a depth map has been applied
+    final_plans = []    # depth maps applied once to the finished model
+    man = None          # mesh model, once a per-step depth map has been applied
     tol = project.settings.stl_tolerance
     for i, st in enumerate(steps):
         if progress:
@@ -924,24 +926,28 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
         if not model.Solids():
             raise BuildError(f"After step '{st.name}' nothing is left. Check its kind (add/cut) and position.")
         if man is not None:
+            # A per-step depth map is already in: carry this step's boolean on the mesh too.
             from .relief import shape_to_manifold
             if progress:
                 progress(f"Step {i + 1}/{len(steps)}: {st.name} (relief mesh)")
             b = shape_to_manifold(body, tol)
             man = man + b if st.op == "add" else (man - b if st.op == "cut" else man ^ b)
         if any(r.applied and r.enabled for v in project.views_in_step(st) for r in v.reliefs):
+            # Keep where this step's drawings sit (their scale and position) for the depth maps.
             from .relief import ReliefError, apply_reliefs, plans_for_step, shape_to_manifold
-            if progress:
-                progress(f"Step {i + 1}/{len(steps)}: {st.name} (depth maps)")
             if preps is None:
                 preps = prepare(project, geometry_views(project, st))
                 resolve_markers(project, {pv.view.id: pv for pv in preps}, [])
             plans = plans_for_step(project, st, preps)
-            if plans:
+            final_plans += [p for p in plans if p.relief.stage != "step"]
+            now = [p for p in plans if p.relief.stage == "step"]
+            if now:
+                if progress:
+                    progress(f"Step {i + 1}/{len(steps)}: {st.name} (depth maps)")
                 try:
                     if man is None:
                         man = shape_to_manifold(model, tol)
-                    man = apply_reliefs(man, plans, all_warnings)
+                    man = apply_reliefs(man, now, all_warnings)
                 except (ReliefError, ImportError) as ex:
                     all_warnings.append(f"{st.name}: depth maps skipped ({ex}).")
 
@@ -949,12 +955,9 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
     shape = cq.Compound.makeCompound(solids) if len(solids) > 1 else solids[0]
     if len(solids) > 1:
         all_warnings.append(f"The result is {len(solids)} separate pieces.")
-    relief_mesh = None
-    if man is not None:
-        from .relief import from_manifold
-        relief_mesh = from_manifold(man)
-        if project.settings.fillet > 0:
-            all_warnings.append("Edge rounding is not applied to a model with depth maps.")
+    if project.settings.fillet > 0 and man is not None:
+        all_warnings.append("Edge rounding is skipped on a model with a depth map applied per step "
+                            "(set its 'Apply to' to the finished model to keep the rounding).")
     elif project.settings.fillet > 0:
         try:
             rounded = shape.fillet(project.settings.fillet, shape.Edges())
@@ -965,6 +968,22 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
         except Exception:
             all_warnings.append(f"Edge rounding of {project.settings.fillet:g} mm failed (some edges are too "
                                 "short or too tight for that radius); the model is shown without it.")
+    # "Finished model" depth maps go on last, onto the merged (and rounded) model: each is
+    # projected along its drawing's view direction onto whatever surface the whole model shows.
+    if final_plans:
+        from .relief import ReliefError, apply_reliefs, shape_to_manifold
+        if progress:
+            progress(f"Depth maps on the finished model ({len(final_plans)})")
+        try:
+            if man is None:
+                man = shape_to_manifold(shape, tol)
+            man = apply_reliefs(man, final_plans, all_warnings)
+        except (ReliefError, ImportError) as ex:
+            all_warnings.append(f"Depth maps skipped ({ex}).")
+    relief_mesh = None
+    if man is not None:
+        from .relief import from_manifold
+        relief_mesh = from_manifold(man)
     return BuildResult(shape, all_warnings, results, relief_mesh)
 
 

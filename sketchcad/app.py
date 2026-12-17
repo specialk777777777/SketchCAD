@@ -1132,6 +1132,12 @@ class MainWindow(QMainWindow):
         self.r_invert = QCheckBox("Invert (dark = high)")
         self.r_back = QCheckBox("Project onto the far side")
         self.r_enabled = QCheckBox("Use in model")
+        self.r_stage = QComboBox()
+        self.r_stage.addItems(["finished model", "its own step"])
+        self.r_stage.setToolTip("Finished model: projected onto the whole merged model after every step "
+                                "(and edge rounding).\nIts own step: applied right after this drawing's step, "
+                                "so later steps (a stone seat cut, an add-on) act on the relief.")
+        self.r_stage.currentIndexChanged.connect(self.on_relief_props)
         for cb in (self.r_invert, self.r_back, self.r_enabled):
             cb.toggled.connect(self.on_relief_props)
         self.r_place_widgets = (self.r_x, self.r_y, self.r_scale, self.r_rot, self.r_fit)
@@ -1152,6 +1158,7 @@ class MainWindow(QMainWindow):
         f.addRow("Smooth", self.r_blur)
         f.addRow("Detail", self.r_res)
         f.addRow(self.r_invert)
+        f.addRow("Apply to", self.r_stage)
         f.addRow(self.r_back)
         f.addRow(self.r_enabled)
         self.r_form = QWidget()
@@ -1188,7 +1195,7 @@ class MainWindow(QMainWindow):
 
     def _relief_widgets(self):
         return (self.r_x, self.r_y, self.r_scale, self.r_rot, self.r_opacity, self.r_height, self.r_offset,
-                self.r_blur, self.r_res, self.r_invert, self.r_back, self.r_enabled)
+                self.r_blur, self.r_res, self.r_invert, self.r_back, self.r_enabled, self.r_stage)
 
     def _show_relief(self):
         r = self.current_relief
@@ -1209,6 +1216,7 @@ class MainWindow(QMainWindow):
             self.r_res.setValue(r.resolution)
             self.r_invert.setChecked(r.invert)
             self.r_back.setChecked(r.from_back)
+            self.r_stage.setCurrentIndex(1 if r.stage == "step" else 0)
             self.r_enabled.setChecked(r.enabled)
             for wd in ws:
                 wd.blockSignals(False)
@@ -1243,6 +1251,7 @@ class MainWindow(QMainWindow):
         r.opacity = self.r_opacity.value() / 100.0
         r.height, r.offset = self.r_height.value(), self.r_offset.value()
         r.blur, r.resolution = self.r_blur.value(), self.r_res.value()
+        r.stage = "step" if self.r_stage.currentIndex() == 1 else "final"
         r.invert, r.from_back, r.enabled = (self.r_invert.isChecked(), self.r_back.isChecked(),
                                             self.r_enabled.isChecked())
         it = self.r_list.currentItem()

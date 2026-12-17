@@ -1,6 +1,7 @@
 """Depth-map example: the signet ring from make_signet_ring.py with a filigree depth map laid
 over the top view of its head. The pattern (a twisted rope around the stone seat with a ring of
-beads) is raised 0.4 mm, and the plate between is engraved 0.1 mm deep (offset -0.1).
+beads) is raised 0.4 mm, and the plate between is engraved 0.1 mm deep (offset -0.1). It is
+applied to its own step (the head), so the stone seat cut afterwards goes cleanly through it.
 
 Run:  python examples/make_filigree_signet.py examples/filigree
 Then: python -m sketchcad build examples/filigree/signet.sketchcad.json -o filigree.stl
@@ -50,7 +51,8 @@ def main(out):
     # The head top drawing is about base.S px per mm; centre the map on the ring centre.
     top.reliefs.append(Relief(f"{out}/filigree_depth.png", x=base.C[0], y=base.C[1],
                               scale=base.S / PX_MM, height=0.4, offset=-0.1, resolution=0.03,
-                              applied=True, name="Filigree"))
+                              applied=True, name="Filigree",
+                              stage="step"))   # before the seat cut, so the seat stays clean
     proj.save(f"{out}/signet.sketchcad.json")
     print("wrote", out)
 

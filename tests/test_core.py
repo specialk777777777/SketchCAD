@@ -177,8 +177,8 @@ def test_detail_drawing_is_spliced_into_its_parent(tmp_path):
 
 def test_depth_map_relief(tmp_path):
     """A filigree depth map on the signet head's top view: raised parts add material and lift the
-    top by `height`, a sunk base plane removes material, the later seat cut still cuts through,
-    and moving the depth map doesn't rebuild any step body."""
+    top by `height`, a sunk base plane removes material (applied to the finished model, so the
+    seat floor too), and moving the depth map doesn't rebuild any step body."""
     subprocess.check_call([sys.executable, os.path.join(ROOT, "examples", "make_filigree_signet.py"),
                            str(tmp_path)])
     from sketchcad.geometry import bbox, build_report, export, volume
@@ -191,6 +191,8 @@ def test_depth_map_relief(tmp_path):
     a = relief_affine(r, (400, 480))
     assert a @ [239.5, 199.5, 1] == pytest.approx([r.x, r.y])
     r.resolution = 0.06
+    assert r.stage == "step"         # the example applies it before the seat cut
+    r.stage = "final"
 
     r.offset, r.height = 0.0, 0.4
     raised = build_report(p)
@@ -207,9 +209,15 @@ def test_depth_map_relief(tmp_path):
     sunk = build_report(p)
     v2, f2 = sunk.relief_mesh
     assert np.ptp(v2[:, 2]) == pytest.approx(bbox(sunk.shape)[2] - 0.2, abs=0.03)
-    # The plate is about 12 x 10 mm (an ellipse) minus the Ø6 seat: ~66 mm^2 * 0.2.
-    assert mesh_volume(v2, f2) == pytest.approx(base_vol - 0.2 * (math.pi * 6 * 5 - math.pi * 9), rel=0.15,
-                                                abs=3)
+    # Applied to the finished model: the whole 12 x 10 mm ellipse sinks, the seat's floor too.
+    assert mesh_volume(v2, f2) == pytest.approx(base_vol - 0.2 * math.pi * 6 * 5, rel=0.15, abs=3)
+    # Applied to its own step instead: the later seat cut removes the sunk floor again, so less
+    # is taken away (the Ø6 seat area is spared).
+    r.stage = "step"
+    per_step = build_report(p)
+    v3, f3 = per_step.relief_mesh
+    assert mesh_volume(v3, f3) == pytest.approx(mesh_volume(v2, f2) + 0.2 * math.pi * 9, abs=2)
+    r.stage = "final"
     out = tmp_path / "relief.stl"
     export(sunk.shape, str(out), relief_mesh=sunk.relief_mesh)
     assert out.stat().st_size == 84 + 50 * len(f2)

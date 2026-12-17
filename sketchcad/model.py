@@ -98,6 +98,9 @@ class Relief:
     blur: float = 0.0         # depth-map pixels of smoothing
     resolution: float = 0.03  # mm between relief samples
     from_back: bool = False   # project onto the far side instead
+    # "final": onto the finished model, after every step is merged (and edges rounded);
+    # "step": right after its own step, so later steps (cuts, add-ons) act on the relief.
+    stage: str = "final"
     applied: bool = False     # placed and confirmed: used by the build
     enabled: bool = True
     opacity: float = 0.5      # overlay transparency on screen

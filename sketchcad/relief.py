@@ -249,11 +249,14 @@ class ReliefPlan:
     offset: tuple       # step offset (mm)
 
 
+RELIEF_STAGES = ("final", "step")
+
+
 def plans_for_step(project: Project, step, preps) -> list[ReliefPlan]:
     by_id = {pv.view.id: pv for pv in preps}
     out = []
     for v in project.views_in_step(step):
-        rs = [r for r in v.reliefs if r.applied and r.enabled]
+        rs = [r for r in v.reliefs if r.applied and r.enabled]  # both stages; caller splits
         if not rs:
             continue
         pv = by_id.get(v.id)

@@ -130,10 +130,17 @@ view and is projected straight along that view's direction onto the model.
      **Project onto the far side**, **Use in model**. A transparent PNG leaves its clear parts
      untouched.
 
-The surface under the map can be curved: every sample is raised or sunk along the projection
-direction from wherever the model's surface is. The relief is applied right after its step, so
-later steps (a stone seat cut, say) still cut through it. Changing or moving a depth map never
-rebuilds a step's body, only the relief.
+**Apply to** picks when a map goes on:
+- **finished model** (default): last, after every step is merged and edges are rounded.
+- **its own step**: right after its drawing's step, so later steps act on the relief (a stone
+  seat cut goes cleanly through the filigree, an add-on sits on top of it). Edge rounding is
+  skipped when any map is applied this way.
+
+Each sample is raised or sunk along the projection direction from whatever surface the
+model shows there, so curved surfaces work. Applied to the finished model, a map over a stone
+seat also shapes the seat's floor (keep it black there with base plane 0, or apply it to its own
+step, to leave the seat alone). Changing or
+moving a depth map never rebuilds a step's body, only the relief.
 
 The model with relief is a fine triangle mesh, so **STL export carries the relief**. STEP holds
 the smooth model without it (a CAD solid can't hold millions of tiny facets usefully).
@@ -187,7 +194,7 @@ python examples/make_ring_example.py examples/ring   # generate the demo drawing
   dimension types yet (draw a diameter as a straight dimension across the circle).
 - Depth maps are projected straight along one view direction, so on steep sides (a ring
   band's flanks seen from the top) the pattern stretches. Wrapping a map around a band isn't
-  built yet. Edge rounding is skipped on a model with depth maps.
+  built yet.
 - No undo yet; delete and redraw a dimension instead.
 
 ## Development
