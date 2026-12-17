@@ -7,6 +7,8 @@ Exports **STL** (printing) and **STEP** (any CAD program).
 
 ![Ring example: four sketches in, one 3D ring out](docs/ring_demo.png)
 
+![Tapered ring: four lofted sections around the ring axis, following an oval finger hole](docs/tapered_demo.png)
+
 ## Install (Fedora)
 
 ```bash
@@ -31,13 +33,37 @@ Works with Python 3.10 to 3.14.
    - **Ink threshold**: raise it for faint pencil.
    - **Inner closed shapes are holes**: on means a circle inside the outline is a hole
      (ring finger hole); off fills everything inside the outer outline.
+   - **Show fitted curves** draws the clean curves the model will use: blue = straight lines,
+     green = curves, red dots = corners kept sharp. Tune them per view with **Curve fit**
+     (`corners` keeps deliberate corners and straight runs, `smooth` makes one flowing curve,
+     `lines` follows the pixels with straight segments), **Smoothing** (how much pen wobble to
+     iron out) and **Corner angle** (how sharp a turn must be to stay a corner).
 3. **Dimension** (tool 2): drag between two points and type the real size in mm.
    Nearly-horizontal drags measure horizontal distance, nearly-vertical ones vertical; hold
    Shift to snap. Double-click a row in the list to edit it.
-4. For a **section** of something round (like a ring band), set the **Section plane** and draw
-   the **Revolve axis** (tool 4) along the centre line. The profile is spun 360° around it.
-5. **Build 3D model**, look at the **3D model** tab, then **Export STL** / **Export STEP**.
-6. **Save** keeps everything (images are referenced by path) in a `.json` project file.
+4. **Sections** (set **Section plane** to the view the cut is drawn like):
+   - **revolve**: draw the **Revolve axis** (tool 4) along the centre line; the profile is spun
+     360° around it. Good for plain bands.
+   - **loft**, with an axis: each section is one *station* around the axis. Set **Loft station**
+     to its angle, clockwise from 12 o'clock as seen in the front view (0 = top of the ring,
+     90 = right side, 180 = bottom). The profiles are blended all the way round, so a shank can
+     be wide and thick at the top and slim at the bottom. With **Follow the front view's inner
+     outline** on, each profile sits on the finger hole you drew, so oval or shaped holes work.
+     A single loft station with this on gives a constant profile around a non-round hole.
+   - **loft**, without an axis: stations are offsets in mm along the plane's normal, blended in a
+     straight line (e.g. a bar that changes shape along its length).
+   - **extrude**: pushed straight through, like a normal view.
+5. **Check drawings** lists what's missing or contradictory before you build: sizes that come
+   only from drawn proportions, views that disagree about a size, dimensions that contradict each
+   other, ink the outline doesn't account for, gaps between loft stations. Build runs the same
+   check, stops on real problems and lists the rest under the 3D view.
+6. **Model settings**: how lofts blend between sections (`catmull-rom` curves smoothly through
+   every station, `smoothstep` eases in and out of each, `linear` changes evenly), smooth or ruled
+   loft surfaces, number of loft steps, rounding every edge, STL accuracy, and how small a shape
+   counts as a speck.
+7. **Build 3D model**, look at the **3D model** tab, then **Export STL** / **Export STEP**.
+8. In a dimension, **Ring size** turns a US, UK or EU ring size into the inner diameter.
+9. **Save** keeps everything (images are referenced by path) in a `.json` project file.
 
 ### How views are oriented
 
@@ -60,6 +86,10 @@ If you drew a view mirrored (e.g. a left side view), tick **Mirror left/right**.
 - An axis with no dimensions borrows its size from another view that shows the same direction
   (e.g. the top view's width from the front view), so you only dimension each size once.
 - Each view is centred on its outline (a section on its revolve axis), so views line up.
+- Outlines become real CAD curves: straight runs become exact lines, corners are rebuilt where
+  the straight runs would meet (a pen always rounds them a little), and curves become splines.
+- Where views share a face exactly (very common: two views giving the same width), the CAD
+  kernel's boolean is retried with a tiny tolerance until the solid comes out valid.
 
 ### Command line
 
@@ -74,6 +104,8 @@ python examples/make_ring_example.py examples/ring   # generate the demo drawing
   (for example an inside pocket you only drew with dashed hidden lines) won't appear. Sections
   with a revolve axis are the way to get grooves and profiles into round parts.
 - **Detail** and **reference** views are stored but don't shape the model yet.
+- Edge rounding works on simple parts; on lofted or spline-heavy shapes the kernel often can't
+  round every edge, and the model is shown unrounded with a warning.
 - Dimensions set lengths along an axis; angles, radii and diameters-as-circles aren't separate
   dimension types yet (draw a diameter as a straight dimension across the circle).
 - Depth-map relief (filigree, engraving) has a hook in `sketchcad/relief.py` for the

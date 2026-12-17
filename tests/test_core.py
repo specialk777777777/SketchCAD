@@ -60,3 +60,61 @@ def test_ring_follows_dimensions(ring):
     # comfort-fit band: less than a flat 2 x 4 mm band (477 mm^3), more than half of it
     assert 300 < volume(ring) < 477
     assert ring.isValid()
+
+
+def test_corner_fit_keeps_a_square_square():
+    from sketchcad.curves import fit_outline
+    t = np.linspace(0, 1, 50, endpoint=False)
+    sq = np.vstack([np.stack([t * 10, 0 * t], 1), np.stack([10 + 0 * t, t * 10], 1),
+                    np.stack([10 - t * 10, 10 + 0 * t], 1), np.stack([0 * t, 10 - t * 10], 1)])
+    sq += np.random.default_rng(0).normal(0, 0.03, sq.shape)
+    segs = fit_outline(sq, "corners")
+    assert [s.kind for s in segs] == ["line"] * 4
+    corners = np.array([s.pts[0] for s in segs])
+    for c in ([0, 0], [10, 0], [10, 10], [0, 10]):
+        assert np.min(np.linalg.norm(corners - c, axis=1)) < 0.1
+
+
+def test_smooth_fit_of_circle_is_one_loop():
+    from sketchcad.curves import fit_outline
+    t = np.linspace(0, 2 * np.pi, 300, endpoint=False)
+    segs = fit_outline(np.stack([5 * np.cos(t), 5 * np.sin(t)], 1), "corners")
+    assert len(segs) == 1 and segs[0].kind == "loop"
+
+
+def test_blend_hits_stations_and_wraps():
+    from sketchcad.geometry import blend
+    profs = [np.full((4, 2), v) for v in (1.0, 2.0, 3.0, 2.0)]
+    xs = [0.0, 90.0, 180.0, 270.0]
+    for m in ("linear", "smoothstep", "catmull-rom"):
+        for x, v in zip(xs, (1, 2, 3, 2)):
+            assert blend(xs, profs, x, m, period=360)[0, 0] == pytest.approx(v)
+        assert 1.0 < blend(xs, profs, 315, m, period=360)[0, 0] < 2.0
+
+
+def test_ring_sizes():
+    from sketchcad.app import ring_size_to_diameter
+    assert ring_size_to_diameter(0, "7") == pytest.approx(17.32, abs=0.05)
+    assert ring_size_to_diameter(2, "54") == pytest.approx(17.19, abs=0.05)
+    assert ring_size_to_diameter(1, "O") == pytest.approx(17.73, abs=0.3)
+
+
+def test_advisor_flags_missing_dimensions(tmp_path):
+    from sketchcad.advisor import check
+    img = tmp_path / "f.png"
+    a = np.full((200, 200), 240, np.uint8)
+    cv2.rectangle(a, (50, 50), (150, 150), 20, 3)
+    cv2.imwrite(str(img), a)
+    issues = check(Project([View(str(img), "front"), View(str(img), "side")]))
+    assert any(i.level == "error" and "dimension" in i.message for i in issues)
+
+
+def test_tapered_ring_loft(tmp_path):
+    subprocess.check_call([sys.executable, os.path.join(ROOT, "examples", "make_tapered_ring.py"), str(tmp_path)])
+    from sketchcad.geometry import bbox, build_report
+    res = build_report(Project.load(str(tmp_path / "tapered.sketchcad.json")))
+    x, y, z = bbox(res.shape)
+    assert y == pytest.approx(6.0, abs=0.3)            # widest at the top station
+    assert x == pytest.approx(17.5 + 2 * 2.0, abs=0.4)  # hole + side thickness both sides
+    assert z == pytest.approx(16.5 + 3.0 + 1.6, abs=0.4)
+    assert res.shape.isValid()
