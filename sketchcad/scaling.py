@@ -31,6 +31,15 @@ class AxisMap:
         out = np.where(px > b[-1], m[-1] + (px - b[-1]) * self.base, out)
         return out
 
+    def inverse(self, mm):
+        """mm -> pixel (the map is increasing, so this is well defined)."""
+        mm = np.asarray(mm, float)
+        b, m = self.breaks, self.mm
+        out = np.interp(mm, m, b)
+        out = np.where(mm < m[0], b[0] + (mm - m[0]) / self.base, out)
+        out = np.where(mm > m[-1], b[-1] + (mm - m[-1]) / self.base, out)
+        return out
+
     def mean_scale(self) -> float:
         if len(self.breaks) < 2:
             return self.base

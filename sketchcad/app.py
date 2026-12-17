@@ -28,7 +28,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
 from .model import (BLEND_MODES, FIT_MODES, SECTION_MODES, SECTION_PLANES, STEP_OPS, VIEW_KINDS,
-                    Dimension, Project, Settings, Step, View)
+                    Dimension, Project, Relief, Settings, Step, View)
 from .curves import fit_outline
 from .silhouette import outlines
 
@@ -38,6 +38,7 @@ CROP_COLOR = QColor(20, 160, 90)
 OUTLINE_COLOR = QColor(255, 140, 0)
 LINK_COLOR = QColor(150, 40, 200)
 ORIGIN_COLOR = QColor(0, 150, 150)
+RELIEF_COLOR = QColor(230, 40, 200)
 DIM_NAMES = {"h": "horizontal", "v": "vertical", "a": "aligned", "d": "diameter Ø",
              "r": "radius R", "ang": "angle"}
 
@@ -191,6 +192,16 @@ class DimensionDialog(QDialog):
 
 
 # ----------------------------------------------------------------------------- canvas
+def relief_qtransform(r: Relief, w: int, h: int) -> QTransform:
+    """Item transform that puts a depth map's pixmap where relief.relief_affine says."""
+    t = QTransform()
+    t.translate(r.x, r.y)
+    t.rotate(-r.rotation)
+    t.scale(r.scale, r.scale)
+    t.translate(-w / 2.0, -h / 2.0)
+    return t
+
+
 class Canvas(QGraphicsView):
     """Shows one view's image with its overlays and handles the drawing tools."""
     drawn = Signal(str, object)   # tool name, data (points in image pixels)
@@ -212,6 +223,10 @@ class Canvas(QGraphicsView):
         self.selected_dim = -1
         self.project: Project | None = None
         self._angle_pending = None
+        self.relief_items = []
+        self.active_relief: Relief | None = None
+        self._relief_drag = None
+        self._relief_pm_cache: dict = {}
         self.set_tool("pan")
 
     # tools
@@ -219,13 +234,15 @@ class Canvas(QGraphicsView):
         self.tool = tool
         self._angle_pending = None
         self.setDragMode(QGraphicsView.ScrollHandDrag if tool == "pan" else QGraphicsView.NoDrag)
-        self.viewport().setCursor(Qt.OpenHandCursor if tool == "pan" else Qt.CrossCursor)
+        self.viewport().setCursor(Qt.OpenHandCursor if tool == "pan" else
+                                  Qt.SizeAllCursor if tool == "relief" else Qt.CrossCursor)
 
     def show_view(self, view: View | None):
         sc = self.scene()
         sc.clear()
         self.overlay_items = []
         self.fit_items = []
+        self.relief_items = []
         self.image_item = self.outline_item = None
         self.view = view
         if view is None:
@@ -238,6 +255,7 @@ class Canvas(QGraphicsView):
         self.image_item.setZValue(0)
         sc.setSceneRect(QRectF(pm.rect()).adjusted(-200, -200, 200, 200))
         self.redraw_overlays()
+        self.draw_reliefs()
         QTimer.singleShot(0, lambda: self.image_item and self.fitInView(self.image_item, Qt.KeepAspectRatio))
 
     def set_fit(self, fitted):
@@ -348,6 +366,72 @@ class Canvas(QGraphicsView):
             col = QColor(255, 200, 0) if i == self.selected_dim else DIM_COLOR
             self.overlay_items += self._draw_dim(d, col, lw)
 
+    # depth maps
+    def _relief_pixmap(self, r: Relief):
+        """The depth map as a coloured overlay (dark blue = low, yellow = high)."""
+        try:
+            sig = (r.image_path, r.invert, r.blur, os.path.getmtime(r.image_path))
+        except OSError:
+            return None
+        if sig not in self._relief_pm_cache:
+            from .relief import ReliefError, _height_image
+            try:
+                g, a = _height_image(r)
+            except ReliefError:
+                return None
+            rgb = cv2.applyColorMap((g * 255).astype(np.uint8), cv2.COLORMAP_PLASMA)[:, :, ::-1]
+            alpha = np.full(g.shape, 255, np.uint8) if a is None else (a * 255).astype(np.uint8)
+            rgba = np.ascontiguousarray(np.dstack([rgb, alpha]))
+            h, w = g.shape
+            img = QImage(rgba.data, w, h, w * 4, QImage.Format_RGBA8888).copy()
+            self._relief_pm_cache = {sig: QPixmap.fromImage(img)}  # keep one; they can be big
+        return self._relief_pm_cache[sig]
+
+    def draw_reliefs(self):
+        sc = self.scene()
+        for it in self.relief_items:
+            sc.removeItem(it)
+        self.relief_items = []
+        v = self.view
+        if v is None or self.image_item is None:
+            return
+        size = max(self.image_item.pixmap().width(), self.image_item.pixmap().height())
+        lw = max(2.0, size / 400)
+        from .relief import relief_corners
+        for r in v.reliefs:
+            active = r is self.active_relief
+            if not r.enabled and not active:
+                continue
+            pm = self._relief_pixmap(r) if (active or r.applied) else None
+            if pm is None and not active:
+                continue
+            if pm is not None:
+                it = sc.addPixmap(pm)
+                it.setTransform(relief_qtransform(r, pm.width(), pm.height()))
+                it.setOpacity(r.opacity if active else r.opacity * 0.5)
+                it.setTransformationMode(Qt.SmoothTransformation)
+                it.setZValue(1.8)
+                self.relief_items.append(it)
+                c = relief_corners(r, (pm.height(), pm.width()))
+                path = QPainterPath(QPointF(*c[0]))
+                for p in c[1:]:
+                    path.lineTo(QPointF(*p))
+                path.closeSubpath()
+                pen = QPen(RELIEF_COLOR, lw * (1.0 if active else 0.6),
+                           Qt.DashLine if not r.applied else Qt.SolidLine)
+                fr = sc.addPath(path, pen)
+                fr.setZValue(1.9)
+                self.relief_items.append(fr)
+                state = "applied" if r.applied else "placing: drag, Shift+wheel = size, Ctrl+wheel = turn"
+                t = self._label(f"depth map: {r.name or os.path.basename(r.image_path)} ({state})",
+                                RELIEF_COLOR, QPointF(*c[0]), "above")
+                self.relief_items.append(t)
+
+    def _relief_editable(self) -> bool:
+        r = self.active_relief
+        return self.tool == "relief" and r is not None and not r.applied and self.view is not None \
+            and r in self.view.reliefs
+
     def _label(self, text, col, anchor: QPointF, place: str):
         """Screen-sized text with a light background; stays readable at any zoom."""
         font = QFont()
@@ -429,7 +513,19 @@ class Canvas(QGraphicsView):
 
     # mouse
     def wheelEvent(self, e):
-        f = 1.25 if e.angleDelta().y() > 0 else 0.8
+        d = e.angleDelta().y() or e.angleDelta().x()
+        mods = e.modifiers()
+        if self._relief_editable() and mods & (Qt.ShiftModifier | Qt.ControlModifier) and d:
+            r = self.active_relief
+            notches = d / 120.0
+            if mods & Qt.ControlModifier:
+                r.rotation = (r.rotation + (5.0 if mods & Qt.ShiftModifier else 1.0) * notches + 180) % 360 - 180
+            else:
+                r.scale = max(1e-3, r.scale * 1.03 ** notches)
+            self.draw_reliefs()
+            self.drawn.emit("relief", None)
+            return
+        f = 1.25 if d > 0 else 0.8
         self.scale(f, f)
 
     LINE_TOOLS = ("dimension", "diameter", "radius", "angle", "axis", "section_line")
@@ -442,6 +538,16 @@ class Canvas(QGraphicsView):
         return self.mapToScene(e.position().toPoint())
 
     def mousePressEvent(self, e):
+        if self.tool == "relief":
+            if e.button() == Qt.LeftButton and self._relief_editable():
+                r = self.active_relief
+                self._relief_drag = (self._pt(e), r.x, r.y)
+                self.viewport().setCursor(Qt.ClosedHandCursor)
+                return
+            if e.button() == Qt.LeftButton:
+                self.window().statusBar().showMessage(
+                    "Select a depth map that isn't applied yet (or press 'Move again') to place it.", 5000)
+                return
         if self.tool != "pan" and e.button() == Qt.LeftButton and self.view and self.image_item:
             if self._angle_pending is not None:
                 vtx, arm1 = self._angle_pending
@@ -463,6 +569,12 @@ class Canvas(QGraphicsView):
 
     def mouseMoveEvent(self, e):
         p = self._pt(e)
+        if self._relief_drag is not None:
+            s, x0, y0 = self._relief_drag
+            r = self.active_relief
+            r.x, r.y = x0 + p.x() - s.x(), y0 + p.y() - s.y()
+            self.draw_reliefs()
+            return
         if self._angle_pending is not None:
             vtx, _ = self._angle_pending
             self._clear_rubber()
@@ -496,6 +608,11 @@ class Canvas(QGraphicsView):
         return QPointF(s.x(), p.y())
 
     def mouseReleaseEvent(self, e):
+        if self._relief_drag is not None and e.button() == Qt.LeftButton:
+            self._relief_drag = None
+            self.viewport().setCursor(Qt.SizeAllCursor)
+            self.drawn.emit("relief", None)
+            return
         if self._drag_start is not None and e.button() == Qt.LeftButton:
             s = self._drag_start
             p = self._pt(e)
@@ -593,7 +710,7 @@ class Preview3D(QWidget):
 
 # ----------------------------------------------------------------------------- background build
 class BuildWorker(QObject):
-    done = Signal(object, object, object)  # shape (or None), list of advisor Issues, step results
+    done = Signal(object, object, object, object)  # shape (or None), Issues, step results, relief mesh
     progress = Signal(str)
 
     def __init__(self, project: Project, upto: str | None = None):
@@ -609,15 +726,15 @@ class BuildWorker(QObject):
         except Exception:
             issues = [Issue("warning", None, "The drawing check itself failed:\n" + traceback.format_exc())]
         if any(i.level == "error" for i in issues):
-            self.done.emit(None, issues, [])
+            self.done.emit(None, issues, [], None)
             return
         try:
             res = build_report(self.project, upto=self.upto, progress=self.progress.emit)
             issues += [Issue("warning", None, w) for w in res.warnings]
-            self.done.emit(res.shape, issues, res.steps)
+            self.done.emit(res.shape, issues, res.steps, res.relief_mesh)
         except Exception as ex:
             msg = str(ex) if isinstance(ex, BuildError) else traceback.format_exc()
-            self.done.emit(None, issues + [Issue("error", None, msg)], [])
+            self.done.emit(None, issues + [Issue("error", None, msg)], [], None)
 
 
 # ----------------------------------------------------------------------------- main window
@@ -626,6 +743,7 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.project = Project()
         self.shape = None
+        self.relief_mesh = None
         self.dirty = False
         self._thread = None
         self.resize(1400, 860)
@@ -746,7 +864,9 @@ class MainWindow(QMainWindow):
                 ("detail_circle", "Detail circle", "0", "On a main view: drag from the centre outward around the "
                  "area a detail drawing enlarges, then pick the detail"),
                 ("detail_boundary", "Detail boundary", "Shift+0", "On a detail drawing: drag the circle around "
-                 "the same area, so it lines up with its main view")):
+                 "the same area, so it lines up with its main view"),
+                ("relief", "Place depth map", "D", "Move the selected depth map: drag to move, Shift+wheel to "
+                 "resize, Ctrl+wheel to turn (Ctrl+Shift = 5° steps)")):
             a = QAction(text, self, checkable=True)
             a.setShortcut(QKeySequence(sc))
             a.setToolTip(f"{tip}  [{sc}]")
@@ -944,7 +1064,11 @@ class MainWindow(QMainWindow):
         hint.setWordWrap(True)
         hint.setStyleSheet("color: gray")
         dl.addWidget(hint)
-        lay.addWidget(dbox, 1)
+        self.dim_table.setMinimumHeight(110)
+        self.dim_table.setMaximumHeight(190)
+        lay.addWidget(dbox)
+        lay.addWidget(self._build_relief_box())
+        lay.addStretch(1)
 
         vrow = QHBoxLayout()
         b_remove = QPushButton("Remove view")
@@ -952,6 +1076,252 @@ class MainWindow(QMainWindow):
         vrow.addWidget(b_remove)
         lay.addLayout(vrow)
         return w
+
+    def _build_relief_box(self) -> QWidget:
+        box = QGroupBox("Depth maps (relief, filigree, engraving)")
+        lay = QVBoxLayout(box)
+        self.r_list = QListWidget()
+        self.r_list.setMaximumHeight(70)
+        self.r_list.currentRowChanged.connect(lambda _r: self._show_relief())
+        lay.addWidget(self.r_list)
+        row = QHBoxLayout()
+        b_add = QPushButton("Add depth map…")
+        b_add.setToolTip("A grayscale image: white = high, black = low (e.g. from your depth mapper)")
+        b_add.clicked.connect(self.add_relief)
+        b_del = QPushButton("Remove")
+        b_del.clicked.connect(self.remove_relief)
+        row.addWidget(b_add)
+        row.addWidget(b_del)
+        lay.addLayout(row)
+
+        f = QFormLayout()
+        def dsp(lo, hi, dec, step, suffix="", tip=""):
+            sp = QDoubleSpinBox()
+            sp.setRange(lo, hi)
+            sp.setDecimals(dec)
+            sp.setSingleStep(step)
+            sp.setSuffix(suffix)
+            sp.setToolTip(tip)
+            sp.setKeyboardTracking(False)
+            sp.valueChanged.connect(self.on_relief_props)
+            return sp
+        self.r_x = dsp(-1e5, 1e5, 1, 1, " px")
+        self.r_y = dsp(-1e5, 1e5, 1, 1, " px")
+        self.r_scale = dsp(0.001, 1000, 4, 0.01, "", "Drawing pixels per depth-map pixel")
+        self.r_rot = dsp(-180, 180, 1, 1, "°", "Counter-clockwise")
+        self.r_opacity = QSpinBox()
+        self.r_opacity.setRange(5, 100)
+        self.r_opacity.setSuffix(" %")
+        self.r_opacity.valueChanged.connect(self.on_relief_props)
+        self.r_size = QLabel()
+        self.r_size.setStyleSheet("color: gray")
+        self.r_fit = QPushButton("Fit to outline")
+        self.r_fit.setToolTip("Centre the depth map on this drawing's outline and size it to fit inside")
+        self.r_fit.clicked.connect(self.fit_relief)
+        self.r_apply = QPushButton("Apply")
+        self.r_apply.setToolTip("Lock the placement: the build projects the depth map straight down onto the "
+                                "model along this drawing's viewing direction")
+        self.r_apply.clicked.connect(self.toggle_relief_applied)
+        self.r_height = dsp(-50, 50, 3, 0.05, " mm", "Height difference from black to white. Negative = "
+                            "white goes down.")
+        self.r_offset = dsp(-50, 50, 3, 0.05, " mm", "Normal plane height: where black sits relative to the "
+                            "model surface. 0 = on the surface (only raised). Negative = the base is sunk in, "
+                            "so dark parts become engraving.")
+        self.r_blur = dsp(0, 50, 1, 0.5, " px", "Soften the depth map before use (depth-map pixels)")
+        self.r_res = dsp(0.005, 1, 3, 0.005, " mm", "Spacing of relief samples. Smaller = finer and slower.")
+        self.r_invert = QCheckBox("Invert (dark = high)")
+        self.r_back = QCheckBox("Project onto the far side")
+        self.r_enabled = QCheckBox("Use in model")
+        for cb in (self.r_invert, self.r_back, self.r_enabled):
+            cb.toggled.connect(self.on_relief_props)
+        self.r_place_widgets = (self.r_x, self.r_y, self.r_scale, self.r_rot, self.r_fit)
+        xy = QHBoxLayout()
+        xy.addWidget(self.r_x)
+        xy.addWidget(self.r_y)
+        f.addRow("Centre x, y", xy)
+        f.addRow("Scale", self.r_scale)
+        f.addRow("Rotation", self.r_rot)
+        f.addRow("Overlay opacity", self.r_opacity)
+        f.addRow(self.r_size)
+        pr = QHBoxLayout()
+        pr.addWidget(self.r_fit)
+        pr.addWidget(self.r_apply)
+        f.addRow(pr)
+        f.addRow("Height (black→white)", self.r_height)
+        f.addRow("Base plane height", self.r_offset)
+        f.addRow("Smooth", self.r_blur)
+        f.addRow("Detail", self.r_res)
+        f.addRow(self.r_invert)
+        f.addRow(self.r_back)
+        f.addRow(self.r_enabled)
+        self.r_form = QWidget()
+        self.r_form.setLayout(f)
+        lay.addWidget(self.r_form)
+        return box
+
+    # ---- depth maps
+    @property
+    def current_relief(self) -> Relief | None:
+        v = self.current
+        i = self.r_list.currentRow()
+        if v is None or not (0 <= i < len(v.reliefs)):
+            return None
+        return v.reliefs[i]
+
+    def _relief_text(self, r: Relief) -> str:
+        state = "applied" if r.applied else "placing"
+        if not r.enabled:
+            state += ", off"
+        return f"{r.name or os.path.basename(r.image_path)}  ({state})"
+
+    def _refresh_reliefs(self, select: int | None = None):
+        v = self.current
+        self.r_list.blockSignals(True)
+        self.r_list.clear()
+        if v is not None:
+            self.r_list.addItems([self._relief_text(r) for r in v.reliefs])
+            if v.reliefs:
+                n = len(v.reliefs)
+                self.r_list.setCurrentRow(min(select if select is not None else n - 1, n - 1))
+        self.r_list.blockSignals(False)
+        self._show_relief()
+
+    def _relief_widgets(self):
+        return (self.r_x, self.r_y, self.r_scale, self.r_rot, self.r_opacity, self.r_height, self.r_offset,
+                self.r_blur, self.r_res, self.r_invert, self.r_back, self.r_enabled)
+
+    def _show_relief(self):
+        r = self.current_relief
+        self.canvas.active_relief = r
+        self.r_form.setEnabled(r is not None)
+        if r is not None:
+            ws = self._relief_widgets()
+            for wd in ws:
+                wd.blockSignals(True)
+            self.r_x.setValue(r.x)
+            self.r_y.setValue(r.y)
+            self.r_scale.setValue(r.scale)
+            self.r_rot.setValue(r.rotation)
+            self.r_opacity.setValue(int(round(r.opacity * 100)))
+            self.r_height.setValue(r.height)
+            self.r_offset.setValue(r.offset)
+            self.r_blur.setValue(r.blur)
+            self.r_res.setValue(r.resolution)
+            self.r_invert.setChecked(r.invert)
+            self.r_back.setChecked(r.from_back)
+            self.r_enabled.setChecked(r.enabled)
+            for wd in ws:
+                wd.blockSignals(False)
+            for wd in self.r_place_widgets:
+                wd.setEnabled(not r.applied)
+            self.r_apply.setText("Move again" if r.applied else "Apply")
+            it = self.r_list.currentItem()
+            if it:
+                it.setText(self._relief_text(r))
+            self._update_relief_size()
+        self.canvas.draw_reliefs()
+
+    def _update_relief_size(self):
+        r, v = self.current_relief, self.current
+        if r is None or v is None:
+            self.r_size.setText("")
+            return
+        pm = self.canvas._relief_pixmap(r)
+        if pm is None:
+            self.r_size.setText("Can't read this depth map.")
+            return
+        k = self._approx_mm_per_px(v) * r.scale
+        self.r_size.setText(f"≈ {pm.width() * k:.2f} × {pm.height() * k:.2f} mm on the model, "
+                            f"{r.resolution * 1000:.0f} µm detail")
+
+    def on_relief_props(self, *_):
+        r = self.current_relief
+        if r is None:
+            return
+        r.x, r.y = self.r_x.value(), self.r_y.value()
+        r.scale, r.rotation = self.r_scale.value(), self.r_rot.value()
+        r.opacity = self.r_opacity.value() / 100.0
+        r.height, r.offset = self.r_height.value(), self.r_offset.value()
+        r.blur, r.resolution = self.r_blur.value(), self.r_res.value()
+        r.invert, r.from_back, r.enabled = (self.r_invert.isChecked(), self.r_back.isChecked(),
+                                            self.r_enabled.isChecked())
+        it = self.r_list.currentItem()
+        if it:
+            it.setText(self._relief_text(r))
+        self._update_relief_size()
+        self.canvas.draw_reliefs()
+        self._mark_dirty()
+
+    def add_relief(self):
+        v = self.current
+        if v is None:
+            return
+        if v.kind not in ("front", "side", "top"):
+            QMessageBox.information(self, "Depth map", "Depth maps go on a front, side or top view: they are "
+                                    "projected along that view's direction onto the model.")
+            return
+        p, _ = QFileDialog.getOpenFileName(self, "Add depth map", os.path.dirname(v.image_path),
+                                           "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp)")
+        if not p:
+            return
+        r = Relief(p, name=os.path.splitext(os.path.basename(p))[0])
+        v.reliefs.append(r)
+        self._refresh_reliefs(len(v.reliefs) - 1)
+        self.fit_relief()
+        self.tool_actions["relief"].setChecked(True)
+        self.canvas.set_tool("relief")
+        self.statusBar().showMessage("Place the depth map: drag it, Shift+wheel to resize, Ctrl+wheel to turn, "
+                                     "then press Apply.", 10000)
+        self._mark_dirty()
+
+    def fit_relief(self):
+        r, v = self.current_relief, self.current
+        if r is None or v is None or r.applied:
+            return
+        pm = self.canvas._relief_pixmap(r)
+        if pm is None:
+            return
+        try:
+            from .geometry import view_mask
+            mask, _ = view_mask(v, cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE), self.project)
+            ys, xs = np.nonzero(mask)
+            x0, x1, y0, y1 = xs.min(), xs.max(), ys.min(), ys.max()
+        except Exception:
+            h, w = self.canvas.image_item.pixmap().height(), self.canvas.image_item.pixmap().width()
+            x0, x1, y0, y1 = 0, w, 0, h
+        r.x, r.y = (x0 + x1) / 2.0, (y0 + y1) / 2.0
+        t = np.radians(r.rotation)
+        bw = abs(np.cos(t)) * pm.width() + abs(np.sin(t)) * pm.height()
+        bh = abs(np.sin(t)) * pm.width() + abs(np.cos(t)) * pm.height()
+        r.scale = float(min((x1 - x0) / bw, (y1 - y0) / bh))
+        self._show_relief()
+        self._mark_dirty()
+
+    def toggle_relief_applied(self):
+        r = self.current_relief
+        if r is None:
+            return
+        r.applied = not r.applied
+        if r.applied:
+            self.tool_actions["pan"].setChecked(True)
+            self.canvas.set_tool("pan")
+            self.statusBar().showMessage("Depth map applied: the next build projects it onto the model.", 8000)
+        else:
+            self.tool_actions["relief"].setChecked(True)
+            self.canvas.set_tool("relief")
+        it = self.r_list.currentItem()
+        if it:
+            it.setText(self._relief_text(r))
+        self._show_relief()
+        self._mark_dirty()
+
+    def remove_relief(self):
+        v, r = self.current, self.current_relief
+        if r is None:
+            return
+        v.reliefs.remove(r)
+        self._refresh_reliefs()
+        self._mark_dirty()
 
     def _set_panel_enabled(self, on: bool):
         if hasattr(self, "side"):
@@ -1172,6 +1542,7 @@ class MainWindow(QMainWindow):
             return
         self.dirty = False
         self.shape = None
+        self.relief_mesh = None
         self.canvas.project = self.project
         self._step_status.clear()
         self._cur_view = self.project.views[0].id if self.project.views else None
@@ -1243,6 +1614,7 @@ class MainWindow(QMainWindow):
             wd.blockSignals(False)
         self._sync_kind_ui()
         self._refresh_dims()
+        self._refresh_reliefs()
         self.tabs.setCurrentWidget(self.canvas)
         self.outline_timer.start()
 
@@ -1389,6 +1761,9 @@ class MainWindow(QMainWindow):
             self._set_and_refresh(boundary=data)
         elif tool in ("section_line", "detail_circle"):
             self._link_child(v, tool, data)
+        elif tool == "relief":
+            self._show_relief()
+            self._mark_dirty()
 
     def _link_child(self, parent: View, tool: str, marker):
         want = "section" if tool == "section_line" else "detail"
@@ -1502,7 +1877,7 @@ class MainWindow(QMainWindow):
         self._worker.done.connect(self._on_built)
         self._thread.start()
 
-    def _on_built(self, shape, issues, steps):
+    def _on_built(self, shape, issues, steps, relief_mesh=None):
         QApplication.restoreOverrideCursor()
         self._thread.quit()
         self._thread.wait()
@@ -1519,12 +1894,23 @@ class MainWindow(QMainWindow):
             return
         from .geometry import bbox, mesh, volume
         self.shape = shape
-        x, y, z = bbox(shape)
-        text = f"Model: {x:.2f} × {y:.2f} × {z:.2f} mm (X width × Y depth × Z height), volume {volume(shape):.1f} mm³"
+        self.relief_mesh = relief_mesh
+        if relief_mesh is not None:
+            from .relief import mesh_volume
+            verts, faces = relief_mesh
+            x, y, z = np.ptp(verts, axis=0)
+            vol = mesh_volume(verts, faces)
+        else:
+            x, y, z = bbox(shape)
+            vol = volume(shape)
+        text = f"Model: {x:.2f} × {y:.2f} × {z:.2f} mm (X width × Y depth × Z height), volume {vol:.1f} mm³"
+        if relief_mesh is not None:
+            text += "  ·  with depth maps"
         if steps:
             reused = sum(r.cached for r in steps)
             text += f"  ·  {len(steps)} step(s), {reused} reused unchanged"
-        verts, faces = mesh(shape)
+        if relief_mesh is None:
+            verts, faces = mesh(shape)
         self.preview.show_mesh(verts, faces, text)
         self.tabs.setCurrentWidget(self.preview)
         self.statusBar().showMessage(text)
@@ -1540,8 +1926,11 @@ class MainWindow(QMainWindow):
             return
         from .geometry import export
         try:
-            export(self.shape, p, tolerance=self.project.settings.stl_tolerance)
-            self.statusBar().showMessage(f"Exported {p}", 6000)
+            export(self.shape, p, tolerance=self.project.settings.stl_tolerance, relief_mesh=self.relief_mesh)
+            msg = f"Exported {p}"
+            if fmt == "step" and self.relief_mesh is not None:
+                msg += " (STEP can't hold the depth-map relief: it is the model without it; use STL for the relief)"
+            self.statusBar().showMessage(msg, 10000)
         except Exception as ex:
             QMessageBox.critical(self, "Export failed", str(ex))
 
@@ -1551,7 +1940,7 @@ class MainWindow(QMainWindow):
             return
         from .geometry import export
         p = os.path.join(tempfile.gettempdir(), "sketchcad_preview.stl")
-        export(self.shape, p)
+        export(self.shape, p, relief_mesh=self.relief_mesh)
         subprocess.Popen(["xdg-open", p])
 
     def closeEvent(self, e):
