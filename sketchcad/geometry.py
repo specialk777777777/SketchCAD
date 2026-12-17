@@ -10,21 +10,27 @@ Bodies, one per view or loft group, all intersected:
   stations and can follow the inner outline of the front view (an oval or shaped finger hole).
   Without an axis, stations are offsets along the plane's normal.
 
-Every view trims the result to what it shows. Optionally all edges are rounded at the end.
+Every view trims the result to what it shows (views that agree within drawing noise are
+skipped). That makes one step's body. Steps are then added, cut or intersected in order, each
+step's body cached by a fingerprint of its drawings so only edited steps are rebuilt.
+Optionally all edges are rounded at the end.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
-from dataclasses import dataclass, field
+import os
+from dataclasses import asdict, dataclass, field
 
 import cv2
 import numpy as np
 import cadquery as cq
 
 from .curves import Segment, fit_outline, resample_closed, signed_area
-from .model import Project, View
+from .model import Dimension, Project, Step, View
 from .scaling import AxisMap, solve_axis
-from .silhouette import Outline, filled_mask, outlines
+from .silhouette import Outline, filled_mask, outlines, view_ink
 
 AXIS_VEC = {"X": np.array([1.0, 0, 0]), "Y": np.array([0, 1.0, 0]), "Z": np.array([0, 0, 1.0])}
 GEOMETRY_KINDS = ("front", "side", "top", "section")
@@ -43,6 +49,9 @@ class PreparedView:
     vmap: AxisMap | None = None
     revolve_axis: tuple[str, float] | None = None   # ("h" or "v", pixel coordinate)
     outlines_mm: list[tuple[np.ndarray, list[np.ndarray]]] = field(default_factory=list)
+    center: tuple[float, float] = (0.0, 0.0)          # mm subtracted to centre the outline
+    station: float = 0.0                              # loft station (from the view or its marker)
+    station_from_marker: bool = False
 
     @property
     def frame(self):
@@ -59,11 +68,27 @@ class PreparedView:
     def label(self) -> str:
         return self.view.name or self.view.kind
 
+    def to_mm(self, pts_px: np.ndarray) -> np.ndarray:
+        """Raw image pixel coords -> centred model-plane mm coords (u, v)."""
+        o = _orient_px(self.view, np.asarray(pts_px, float).reshape(-1, 2), self.shape_px)
+        return np.stack([self.umap(o[:, 0]) - self.center[0], self.vmap(o[:, 1]) - self.center[1]], 1)
+
+
+@dataclass
+class StepResult:
+    step_id: str
+    name: str
+    shape: cq.Shape | None
+    warnings: list[str]
+    cached: bool = False
+    error: str | None = None
+
 
 @dataclass
 class BuildResult:
     shape: cq.Shape
     warnings: list[str]
+    steps: list[StepResult] = field(default_factory=list)
 
 
 def _orient_px(view: View, pts: np.ndarray, shape) -> np.ndarray:
@@ -78,24 +103,152 @@ def _orient_px(view: View, pts: np.ndarray, shape) -> np.ndarray:
     return np.stack([u, v], 1)
 
 
-def _dim_intervals(view: View, shape):
-    hs, vs, hints = [], [], []
-    for d in view.dimensions:
-        p = _orient_px(view, np.array([[d.x1, d.y1], [d.x2, d.y2]], float), shape)
+# ----------------------------------------------------------------------------- details
+def detail_transform(parent: View, detail: View):
+    """2x3 affine taking detail-image pixels to parent-image pixels (circle to circle), or None."""
+    if not (detail.marker and detail.boundary):
+        return None
+    pcx, pcy, pr = detail.marker
+    dcx, dcy, dr = detail.boundary
+    if dr <= 0 or pr <= 0:
+        return None
+    k = pr / dr
+    return np.array([[k, 0, pcx - k * dcx], [0, k, pcy - k * dcy]], float)
+
+
+def _linked_details(project: Project | None, v: View) -> list[View]:
+    if project is None:
+        return []
+    return [c for c in project.children(v) if c.kind == "detail" and c.use_in_model
+            and c.marker and c.boundary]
+
+
+def _dims_with_details(project: Project | None, v: View):
+    """This view's dimensions plus those of linked detail views, moved into this image."""
+    dims = list(v.dimensions)
+    for d in _linked_details(project, v):
+        M = detail_transform(v, d)
+        for dm in d.dimensions:
+            pts = np.array([[dm.x1, dm.y1, 1], [dm.x2, dm.y2, 1], [dm.x3, dm.y3, 1]]) @ M.T
+            dims.append(Dimension(pts[0, 0], pts[0, 1], pts[1, 0], pts[1, 1], dm.value, dm.orient,
+                                  dm.label, pts[2, 0], pts[2, 1]))
+    return dims
+
+
+def _dim_intervals(view: View, shape, project: Project | None = None):
+    """Split dimensions into horizontal intervals, vertical intervals, scale hints and angles,
+    all in oriented pixel coords (u right, v up)."""
+    hs, vs, hints, angles = [], [], [], []
+    for d in _dims_with_details(project, view):
+        p = _orient_px(view, np.array([[d.x1, d.y1], [d.x2, d.y2], [d.x3, d.y3]], float), shape)
         if d.orient == "h":
             hs.append((p[0, 0], p[1, 0], d.value))
         elif d.orient == "v":
             vs.append((p[0, 1], p[1, 1], d.value))
-        if d.pixel_length() > 0:
-            hints.append(d.value / d.pixel_length())
-    return hs, vs, hints
+        elif d.orient in ("d", "r"):
+            if d.orient == "d":
+                c, r_px, span = (p[0] + p[1]) / 2, np.linalg.norm(p[1] - p[0]) / 2, d.value
+            else:
+                c, r_px, span = p[0], np.linalg.norm(p[1] - p[0]), 2 * d.value
+            if r_px > 0:
+                hs.append((c[0] - r_px, c[0] + r_px, span))
+                vs.append((c[1] - r_px, c[1] + r_px, span))
+        elif d.orient == "ang":
+            angles.append((p[1] - p[0], p[2] - p[0], d.value))
+            continue
+        L = d.pixel_length()
+        if L > 0:
+            hints.append(d.value / L)
+    return hs, vs, hints, angles
 
 
-def view_mask(v: View, gray: np.ndarray) -> tuple[np.ndarray, tuple[str, float] | None]:
-    """Filled mask for a view; for an axis section, only the larger side of the axis is kept."""
-    mask = filled_mask(v, gray)
+def _angle_ratio(angles, su: float | None, sv: float | None):
+    """Use angle dimensions to find the missing axis scale. Returns (su, sv) with the missing one
+    filled in, or None if no angle can decide it."""
+    if not angles or (su is None) == (sv is None):
+        return None
+    known = su if su is not None else sv
+    ks = np.exp(np.linspace(np.log(0.05), np.log(20), 600)) * known
+
+    def err(k):
+        a_u, a_v = (known, k) if su is not None else (k, known)
+        tot = 0.0
+        for a, b, val in angles:
+            A = np.array([a[0] * a_u, a[1] * a_v])
+            B = np.array([b[0] * a_u, b[1] * a_v])
+            cosang = A @ B / max(1e-12, np.linalg.norm(A) * np.linalg.norm(B))
+            tot += np.degrees(np.arccos(np.clip(cosang, -1, 1))) - val
+        return tot
+
+    e = np.array([err(k) for k in ks])
+    roots = [i for i in range(len(ks) - 1) if np.sign(e[i]) != np.sign(e[i + 1])]
+    if not roots:
+        return None
+    i = min(roots, key=lambda j: abs(np.log(ks[j] / known)))
+    k = float(ks[i] - e[i] * (ks[i + 1] - ks[i]) / (e[i + 1] - e[i]))
+    return (known, k) if su is not None else (k, known)
+
+
+_MASK_CACHE: dict[str, tuple] = {}
+
+
+def _mask_key(v: View, project: Project | None, extra: str = "") -> str:
+    parts = [asdict(v), _file_sig(v.image_path), extra]
+    for d in _linked_details(project, v):
+        parts += [asdict(d), _file_sig(d.image_path)]
+    return hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def view_mask(v: View, gray: np.ndarray | None, project: Project | None = None, keep_both_sides=False
+              ) -> tuple[np.ndarray, tuple[str, float] | None]:
+    """Filled mask for a view, with linked detail drawings spliced in; for an axis section only the
+    larger side of the axis is kept (unless keep_both_sides). Results are memoised, since the
+    checker, the canvas preview and the build all ask for the same masks."""
+    key = _mask_key(v, project, f"both={keep_both_sides}")
+    if key in _MASK_CACHE:
+        m, rev = _MASK_CACHE[key]
+        return m.copy(), rev
+    if gray is None:
+        gray = cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE)
+    out = _view_mask(v, gray, project, keep_both_sides)
+    _MASK_CACHE[key] = (out[0].copy(), out[1])
+    if len(_MASK_CACHE) > 48:
+        _MASK_CACHE.pop(next(iter(_MASK_CACHE)))
+    return out
+
+
+def _view_mask(v: View, gray: np.ndarray, project: Project | None, keep_both_sides: bool):
+    details = _linked_details(project, v)
+
+    def splice(ink: np.ndarray, f: float) -> np.ndarray:
+        # Detail strokes replace the parent's strokes inside the detail circle.
+        for d in details:
+            dgray = cv2.imread(d.image_path, cv2.IMREAD_GRAYSCALE)
+            if dgray is None:
+                continue
+            dink, fd = view_ink(d, dgray)
+            dcx, dcy, dr = d.boundary
+            circ = np.zeros_like(dink)
+            cv2.circle(circ, (int(round(dcx * fd)), int(round(dcy * fd))), max(1, int(round(dr * fd))), 255, -1)
+            dink &= circ
+            M = detail_transform(v, d).copy()
+            # detail working px -> detail full px -> parent full px -> parent working px
+            M[:, :2] *= f / fd
+            M[:, 2] *= f
+            warped = cv2.warpAffine(dink, M, (ink.shape[1], ink.shape[0]), flags=cv2.INTER_LINEAR)
+            warped = np.where(warped > 60, 255, 0).astype(np.uint8)
+            # keep shrunken strokes at least about as thick as the parent's own
+            if M[0, 0] < 0.7:
+                warped = cv2.dilate(warped, np.ones((3, 3), np.uint8))
+            pcx, pcy, pr = d.marker
+            region = np.zeros_like(ink)
+            cv2.circle(region, (int(round(pcx * f)), int(round(pcy * f))), max(1, int(round(pr * f))), 255, -1)
+            ink = np.where(region > 0, warped, ink).astype(np.uint8)
+        return ink
+
+    mask = filled_mask(v, gray, splice if details else None)
     rev = None
-    if v.kind == "section" and v.axis:
+    if v.kind == "section" and v.axis and not keep_both_sides:
         x1, y1, x2, y2 = v.axis
         if abs(x2 - x1) >= abs(y2 - y1):  # horizontal axis line in the image
             yc = int(round((y1 + y2) / 2))
@@ -125,8 +278,16 @@ def _sizes_axis(pv: PreparedView, col: int) -> bool:
     return True
 
 
-def prepare(project: Project) -> list[PreparedView]:
-    views = [v for v in project.views if v.use_in_model and v.kind in GEOMETRY_KINDS]
+def geometry_views(project: Project, step=None) -> list[View]:
+    vs = [v for v in project.views if v.use_in_model and v.kind in GEOMETRY_KINDS]
+    if step is not None:
+        vs = [v for v in vs if project.step_of(v) is step]
+    return vs
+
+
+def prepare(project: Project, views: list[View] | None = None) -> list[PreparedView]:
+    """Read outlines and map them to mm for a set of views that are sized together (one step)."""
+    views = geometry_views(project) if views is None else views
     if not views:
         raise BuildError("No views are marked for the model. Label at least a front, side or top view.")
     min_area = project.settings.min_area_frac
@@ -135,28 +296,30 @@ def prepare(project: Project) -> list[PreparedView]:
         gray = cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE)
         if gray is None:
             raise BuildError(f"Could not read image {v.image_path}")
-        mask, rev = view_mask(v, gray)
+        mask, rev = view_mask(v, gray, project)
         ols = outlines(mask, min_area)
         if not ols:
             raise BuildError(f"No closed outline found in view '{v.name or v.kind}'. "
                              "Try a crop, a lower threshold or more gap closing.")
         oriented = [Outline(_orient_px(v, o.outer, gray.shape), [_orient_px(v, hh, gray.shape) for hh in o.holes])
                     for o in ols]
-        preps.append(PreparedView(v, oriented, gray.shape, revolve_axis=rev))
+        preps.append(PreparedView(v, oriented, gray.shape, revolve_axis=rev, station=float(v.station)))
 
     # 1) Axes that carry dimensions.
     extents: dict[str, float] = {}
     pending = []
     all_scales = []
+    view_angles = {}
     for pv in preps:
-        hs, vs, hints = _dim_intervals(pv.view, pv.shape_px)
+        hs, vs, hints, angles = _dim_intervals(pv.view, pv.shape_px, project)
         all_scales += hints
+        view_angles[id(pv)] = angles
         pts = np.concatenate([o.outer for o in pv.outlines_px])
         for which, iv, col in (("u", hs, 0), ("v", vs, 1)):
             if iv:
                 m = solve_axis(iv)
                 setattr(pv, which + "map", m)
-                axis = pv.frame[0 if which == "u" else 1]
+                axis = pv.frame[col]
                 ext = float(np.ptp(m(pts[:, col])))
                 if _sizes_axis(pv, col):
                     extents[axis] = max(extents.get(axis, 0.0), ext)
@@ -166,22 +329,29 @@ def prepare(project: Project) -> list[PreparedView]:
         raise BuildError("Add at least one dimension so the model has a real size.")
     global_scale = float(np.median(all_scales))
 
-    # 2) Axes without dimensions: match the same model axis in another view, else reuse this
-    #    view's other axis scale, else the median scale of everything.
+    # 2) Axes without dimensions: match the same model axis in another view, else an angle
+    #    dimension in this view, else this view's other axis scale, else the median scale.
     for pv, which, col in pending:
-        axis = pv.frame[0 if which == "u" else 1]
+        axis = pv.frame[col]
         pts = np.concatenate([o.outer for o in pv.outlines_px])
         px_ext = float(np.ptp(pts[:, col]))
+        other = pv.vmap if which == "u" else pv.umap
+        scale = None
         if axis in extents and px_ext > 0 and _sizes_axis(pv, col):
             scale = extents[axis] / px_ext
-        else:
-            other = pv.vmap if which == "u" else pv.umap
+        elif other is not None and view_angles[id(pv)]:
+            sol = _angle_ratio(view_angles[id(pv)], other.mean_scale() if which == "v" else None,
+                               other.mean_scale() if which == "u" else None)
+            if sol:
+                scale = sol[0] if which == "u" else sol[1]
+        if scale is None:
             scale = other.mean_scale() if other else global_scale
         setattr(pv, which + "map", AxisMap.uniform(scale))
         if _sizes_axis(pv, col):
             extents.setdefault(axis, px_ext * scale)
 
-    # 3) Map outlines to mm and centre them (an axis sits at 0).
+    # 3) Map outlines to mm and centre them: on the marked origin if there is one, an axis sits at
+    #    0, otherwise the middle of the outline.
     for pv in preps:
         mapped = []
         for o in pv.outlines_px:
@@ -190,6 +360,9 @@ def prepare(project: Project) -> list[PreparedView]:
         allp = np.concatenate([m[0] for m in mapped])
         cu = (allp[:, 0].min() + allp[:, 0].max()) / 2
         cv_ = (allp[:, 1].min() + allp[:, 1].max()) / 2
+        if pv.view.origin:
+            op = _orient_px(pv.view, np.array([pv.view.origin], float), pv.shape_px)[0]
+            cu, cv_ = float(pv.umap(op[0])), float(pv.vmap(op[1]))
         if pv.revolve_axis:
             kind, c = pv.revolve_axis
             ap = _orient_px(pv.view, np.array([[c, c]], float), pv.shape_px)[0]
@@ -198,8 +371,61 @@ def prepare(project: Project) -> list[PreparedView]:
             else:
                 cu = float(pv.umap(ap[0]))
             pv.revolve_axis = (kind, 0.0)
+        pv.center = (cu, cv_)
         pv.outlines_mm = [(o - [cu, cv_], [h - [cu, cv_] for h in hs]) for o, hs in mapped]
     return preps
+
+
+def _around_axis(pv: PreparedView):
+    """(A, R0, B, A_letter) for a section with a revolve axis."""
+    r_ax, u_ax, _ = pv.frame
+    kind = pv.revolve_axis[0]
+    A_letter = r_ax if kind == "h" else u_ax
+    R0_letter = u_ax if kind == "h" else r_ax
+    A, R0 = AXIS_VEC[A_letter], AXIS_VEC[R0_letter]
+    return A, R0, np.cross(A, R0), A_letter
+
+
+def resolve_markers(project: Project, preps_by_id: dict[str, PreparedView], warnings: list[str]):
+    """Set loft stations from cutting lines drawn on parent views."""
+    for pv in preps_by_id.values():
+        v = pv.view
+        if v.kind != "section" or not v.parent or not v.marker or pv.mode != "loft":
+            continue
+        par = preps_by_id.get(v.parent)
+        if par is None:
+            pview = project.view_by_id(v.parent)
+            if pview is None:
+                warnings.append(f"{pv.label}: its section line is on a view that no longer exists.")
+                continue
+            try:
+                par = prepare(project, [pview])[0]
+            except BuildError as ex:
+                warnings.append(f"{pv.label}: couldn't read its parent view ({ex}).")
+                continue
+            preps_by_id[pview.id] = par
+        x1, y1, x2, y2 = v.marker
+        if pv.revolve_axis:
+            A, R0, B, A_letter = _around_axis(pv)
+            if par.frame[2] != A_letter:
+                warnings.append(f"{pv.label}: a section line for an around-axis loft must be drawn on the "
+                                f"view that looks along the axis ({A_letter}).")
+                continue
+            o = _orient_px(par.view, np.array([[x1, y1], [x2, y2]], float), par.shape_px)
+            d2 = o[1] - o[0]
+            right, up, _ = (AXIS_VEC[a] for a in par.frame)
+            d3 = d2[0] * right + d2[1] * up
+            pv.station = float(np.degrees(np.arctan2(d3 @ B, d3 @ R0)) % 360)
+        else:
+            n = pv.frame[2]
+            if n not in par.frame[:2]:
+                warnings.append(f"{pv.label}: its section line is on a view that doesn't show the "
+                                f"{n} direction, so it can't place the section.")
+                continue
+            col = par.frame.index(n)
+            mid = par.to_mm(np.array([[(x1 + x2) / 2, (y1 + y2) / 2]]))[0]
+            pv.station = float(mid[col])
+        pv.station_from_marker = True
 
 
 # ----------------------------------------------------------------------------- wires
@@ -221,17 +447,18 @@ def segments_wire(segs: list[Segment], right, up) -> cq.Wire:
     return cq.Wire.assembleEdges(edges)
 
 
-def _outline_wire(pts2d: np.ndarray, view: View, right, up) -> cq.Wire:
+def _outline_wire(pts2d: np.ndarray, view: View, right, up, px_mm: float = 0.0) -> cq.Wire:
     mode = view.fit if view.smooth else "lines"
-    return segments_wire(fit_outline(pts2d, mode, view.smoothing, view.corner_angle), right, up)
+    return segments_wire(fit_outline(pts2d, mode, view.smoothing, view.corner_angle, px_mm=px_mm), right, up)
 
 
 def _view_solid(pv: PreparedView, depth: float) -> cq.Shape | None:
     r, u, n = (AXIS_VEC[a] for a in pv.frame)
     solids = []
     for outer, holes in pv.outlines_mm:
-        ow = _outline_wire(outer, pv.view, r, u)
-        iws = [_outline_wire(h, pv.view, r, u) for h in holes]
+        px = 0.5 * (pv.umap.mean_scale() + pv.vmap.mean_scale())
+        ow = _outline_wire(outer, pv.view, r, u, px)
+        iws = [_outline_wire(h, pv.view, r, u, px) for h in holes]
         if pv.mode == "revolve":
             kind, _ = pv.revolve_axis
             axis_dir = r if kind == "h" else u
@@ -327,16 +554,10 @@ def _wire_from_pts(pts3: np.ndarray, smooth: bool) -> cq.Wire:
 def _axis_loft(group: list[PreparedView], preps: list[PreparedView], project: Project,
                warnings: list[str]) -> cq.Shape:
     st = project.settings
-    first = group[0]
-    r_ax, u_ax, _ = first.frame
-    kind = first.revolve_axis[0]
-    A_letter = r_ax if kind == "h" else u_ax
-    R0_letter = u_ax if kind == "h" else r_ax
-    A, R0 = AXIS_VEC[A_letter], AXIS_VEC[R0_letter]
-    B = np.cross(A, R0)
+    A, R0, B, A_letter = _around_axis(group[0])
 
     stations, profiles = [], []
-    for pv in sorted(group, key=lambda p: p.view.station % 360):
+    for pv in sorted(group, key=lambda p: p.station % 360):
         outer = max((o for o, _ in pv.outlines_mm), key=lambda o: abs(signed_area(o)))
         if pv.outlines_mm[0][1]:
             warnings.append(f"{pv.label}: holes inside a loft profile are ignored.")
@@ -346,7 +567,7 @@ def _axis_loft(group: list[PreparedView], preps: list[PreparedView], project: Pr
             warnings.append(f"{pv.label}: its axis runs along {pv.frame[0]}, not {A_letter}; "
                             "all around-axis sections must share one axis.")
             continue
-        stations.append(float(pv.view.station % 360))
+        stations.append(float(pv.station % 360))
         profiles.append(_canonical_profile(prof))
 
     # Optional path: the inner outline of the view that looks along the axis.
@@ -393,8 +614,8 @@ def _axis_loft(group: list[PreparedView], preps: list[PreparedView], project: Pr
 def _linear_loft(group: list[PreparedView], project: Project, warnings: list[str]) -> cq.Shape:
     st = project.settings
     r, u, nrm = (AXIS_VEC[a] for a in group[0].frame)
-    items = sorted(group, key=lambda p: p.view.station)
-    xs = [float(p.view.station) for p in items]
+    items = sorted(group, key=lambda p: p.station)
+    xs = [float(p.station) for p in items]
     if len(set(xs)) < len(xs):
         raise BuildError("Two loft sections in the same plane have the same station. Give each its own offset (mm).")
     profs = []
@@ -415,7 +636,37 @@ def _linear_loft(group: list[PreparedView], project: Project, warnings: list[str
 
 
 # ----------------------------------------------------------------------------- build
-def _robust_intersect(a: cq.Shape, b: cq.Shape, extent: float, warnings: list[str] | None = None) -> cq.Shape:
+def _contains(pv: PreparedView, shape: cq.Shape, tol: float | None = None) -> bool:
+    """True if every point of shape (sampled from a fine mesh) lies within pv's outline, seen
+    along pv's direction, give or take tol mm. Then extruding pv would trim nothing."""
+    right, up, _ = (AXIS_VEC[a] for a in pv.frame)
+    try:
+        verts, _ = mesh(shape, 0.02)
+    except Exception:
+        return False
+    if len(verts) == 0:
+        return False
+    uv = np.stack([verts @ right, verts @ up], 1).astype(np.float32)
+    allp = np.concatenate([o for o, _ in pv.outlines_mm])
+    if tol is None:
+        # Two drawings of the same edge never agree exactly; differences under 0.5% of the
+        # view's size are drawing noise, not a deliberate trim.
+        tol = max(0.01, 0.005 * float(np.ptp(allp, 0).max()))
+    inside = np.zeros(len(uv), bool)
+    for outer, holes in pv.outlines_mm:
+        oc = outer.astype(np.float32).reshape(-1, 1, 2)
+        d_out = np.array([cv2.pointPolygonTest(oc, (float(x), float(y)), True) for x, y in uv])
+        ok = d_out >= -tol
+        for h in holes:
+            hc = h.astype(np.float32).reshape(-1, 1, 2)
+            d_h = np.array([cv2.pointPolygonTest(hc, (float(x), float(y)), True) for x, y in uv])
+            ok &= d_h <= tol
+        inside |= ok
+    return bool(inside.all())
+
+
+def _robust_intersect(a: cq.Shape, b: cq.Shape, extent: float, warnings: list[str] | None = None,
+                      strict: bool = False) -> cq.Shape:
     """Intersect, retrying with small fuzzy tolerances until the result is a valid solid.
     Views often share exactly coincident or tangent faces (two views giving the same width),
     which can trip up the exact boolean."""
@@ -433,7 +684,7 @@ def _robust_intersect(a: cq.Shape, b: cq.Shape, extent: float, warnings: list[st
         if fixed.isValid() and fixed.Solids():
             return fixed
         fallback = fallback or r
-    if fallback is not None:
+    if fallback is not None and not strict:
         if warnings is not None:
             warnings.append("The CAD kernel reported a small defect where two views meet. The STL is "
                             "usually fine; if a STEP import complains, change a view's curve fit slightly.")
@@ -442,48 +693,233 @@ def _robust_intersect(a: cq.Shape, b: cq.Shape, extent: float, warnings: list[st
                      "straight-sided views, or check that the views overlap.")
 
 
-def build_report(project: Project) -> BuildResult:
-    preps = prepare(project)
-    warnings: list[str] = []
+def _step_body(preps: list[PreparedView], project: Project, warnings: list[str]) -> cq.Shape:
+    """The body of one step: every view's body (or loft group) intersected."""
     extent = max(float(np.abs(np.concatenate([o for o, _ in pv.outlines_mm])).max()) for pv in preps)
     depth = extent * 2 + 10
 
-    bodies = []
+    shaped = []      # (body, None): revolves and lofts, which give the shape
+    trimmers = []    # (body, pv): straight-through extrusions, which trim it
     axis_groups: dict[str, list[PreparedView]] = {}
     plane_groups: dict[str, list[PreparedView]] = {}
     for pv in preps:
         if pv.mode == "loft":
             if pv.revolve_axis:
-                kind = pv.revolve_axis[0]
-                axis_groups.setdefault(pv.frame[0] if kind == "h" else pv.frame[1], []).append(pv)
+                axis_groups.setdefault(_around_axis(pv)[3], []).append(pv)
             else:
                 plane_groups.setdefault(pv.frame[2], []).append(pv)
+        elif pv.mode == "revolve":
+            shaped.append((_view_solid(pv, depth), None))
         else:
-            bodies.append(_view_solid(pv, depth))
+            trimmers.append((_view_solid(pv, depth), pv))
     for grp in axis_groups.values():
-        bodies.append(_axis_loft(grp, preps, project, warnings))
+        shaped.append((_axis_loft(grp, preps, project, warnings), None))
     for grp in plane_groups.values():
         b = _linear_loft(grp, project, warnings)
-        bodies.append(b if b is not None else _view_solid(grp[0], depth))
-    bodies = [b for b in bodies if b is not None]
+        if b is not None:
+            shaped.append((b, None))
+        else:
+            trimmers.append((_view_solid(grp[0], depth), grp[0]))
+    shaped = [x for x in shaped if x[0] is not None]
+    trimmers = [x for x in trimmers if x[0] is not None]
 
-    has_3d = any(pv.mode in ("revolve", "loft") for pv in preps)
-    normals = {pv.frame[2] for pv in preps if pv.mode == "extrude"}
+    has_3d = bool(shaped)
+    normals = {pv.frame[2] for _, pv in trimmers}
     if not has_3d and len(normals) < 2:
         raise BuildError("One view alone has no depth. Add a second view (e.g. side or top), "
                          "or a section with a revolve axis.")
-    # Intersect smallest first: cheaper booleans.
-    bodies.sort(key=lambda b: b.BoundingBox().xlen * b.BoundingBox().ylen * b.BoundingBox().zlen)
-    result = bodies[0]
-    for b in bodies[1:]:
-        result = _robust_intersect(result, b, extent, warnings)
+
+    def bbox_vol(b):
+        bb = b.BoundingBox()
+        return bb.xlen * bb.ylen * bb.zlen
+
+    shaped.sort(key=lambda x: bbox_vol(x[0]))
+    trimmers.sort(key=lambda x: bbox_vol(x[0]))
+    order = shaped + trimmers
+    result = order[0][0]
+    for body, pv in order[1:]:
+        # A view that doesn't cut anything off (very common: two views agreeing on a width) is
+        # skipped. That's faster, and it avoids the CAD kernel's trouble with surfaces that touch.
+        if pv is not None and _contains(pv, result):
+            continue
+        try:
+            result = _robust_intersect(result, body, extent, None, strict=True)
+        except BuildError:
+            if pv is None:
+                raise
+            warnings.append(f"{pv.label}: couldn't be combined cleanly with the other views (their edges "
+                            "nearly coincide), so it was left out of this step. If it should trim the "
+                            "shape, make the difference clearer or adjust its dimensions.")
     solids = result.Solids()
     if not solids:
         raise BuildError("The views don't overlap in 3D. Check each view's kind, flips and section plane.")
+    if len(solids) > 1:
+        warnings.append(f"This step is {len(solids)} separate pieces; views may disagree about where things are.")
+    body = cq.Compound.makeCompound(solids) if len(solids) > 1 else solids[0]
+    if not body.isValid():
+        fixed = body.fix()
+        if fixed.isValid():
+            body = fixed
+        else:
+            warnings.append("The CAD kernel reports a small defect in this step's solid; the STL is usually "
+                            "fine, but check it.")
+    return body
+
+
+# ----------------------------------------------------------------------------- cache
+_MEM_CACHE: dict[str, tuple[cq.Shape, list[str]]] = {}
+
+
+def _file_sig(path: str) -> str:
+    try:
+        st = os.stat(path)
+        return f"{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return "missing"
+
+
+_CODE_VERSION = None
+
+
+def _code_version() -> str:
+    """Hash of the geometry code itself, so a cached body from an older version is never reused."""
+    global _CODE_VERSION
+    if _CODE_VERSION is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        h = hashlib.sha1()
+        for fn in ("geometry.py", "curves.py", "silhouette.py", "scaling.py", "model.py"):
+            with open(os.path.join(here, fn), "rb") as f:
+                h.update(f.read())
+        _CODE_VERSION = h.hexdigest()[:12]
+    return _CODE_VERSION
+
+
+def step_key(project: Project, step: Step) -> str:
+    """Fingerprint of everything a step's body depends on: its views, their linked views, the
+    image files and the settings. Same fingerprint = same body, so it can be reused."""
+    related = {}
+    for v in project.views:
+        if project.step_of(v) is step or v.kind == "detail":
+            related[v.id] = v
+    for v in list(related.values()):
+        if v.parent and project.view_by_id(v.parent):
+            related[v.parent] = project.view_by_id(v.parent)
+    data = {
+        "settings": asdict(project.settings),
+        "step": {"op": step.op, "id": step.id},
+        "views": sorted([dict(asdict(v), _img=_file_sig(v.image_path)) for v in related.values()],
+                        key=lambda d: d["id"]),
+        "code": _code_version(),
+    }
+    return hashlib.sha1(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()[:20]
+
+
+def _cache_dir(project: Project) -> str | None:
+    if not project.path:
+        return None
+    return os.path.join(os.path.dirname(os.path.abspath(project.path)), ".sketchcad_cache")
+
+
+def _cache_get(project: Project, key: str):
+    # Booleans can adjust tolerances of their inputs in place, so hand out copies.
+    if key in _MEM_CACHE:
+        shape, warns = _MEM_CACHE[key]
+        return shape.copy(), warns
+    d = _cache_dir(project)
+    if d and os.path.exists(os.path.join(d, key + ".brep")):
+        try:
+            shape = cq.Shape.importBrep(os.path.join(d, key + ".brep"))
+            with open(os.path.join(d, key + ".json")) as f:
+                warns = json.load(f)
+            _MEM_CACHE[key] = (shape, warns)
+            return shape.copy(), warns
+        except Exception:
+            return None
+    return None
+
+
+def _cache_put(project: Project, key: str, shape: cq.Shape, warns: list[str]):
+    shape = shape.copy()
+    _MEM_CACHE[key] = (shape, warns)
+    if len(_MEM_CACHE) > 64:
+        _MEM_CACHE.pop(next(iter(_MEM_CACHE)))
+    d = _cache_dir(project)
+    if d:
+        try:
+            os.makedirs(d, exist_ok=True)
+            shape.exportBrep(os.path.join(d, key + ".brep"))
+            with open(os.path.join(d, key + ".json"), "w") as f:
+                json.dump(warns, f)
+        except OSError:
+            pass
+
+
+def clear_cache(project: Project | None = None):
+    _MEM_CACHE.clear()
+    d = _cache_dir(project) if project else None
+    if d and os.path.isdir(d):
+        for fn in os.listdir(d):
+            if fn.endswith((".brep", ".json")):
+                os.remove(os.path.join(d, fn))
+
+
+# ----------------------------------------------------------------------------- build
+def build_report(project: Project, upto: str | None = None, progress=None) -> BuildResult:
+    """Build step by step. upto = a step id to stop after (for 'build to here').
+    progress(text) is called before each step. Unchanged steps come from the cache."""
+    steps = [s for s in project.steps if s.enabled]
+    if upto:
+        ids = [s.id for s in project.steps]
+        if upto in ids:
+            steps = [s for s in steps if ids.index(s.id) <= ids.index(upto)]
+    steps = [s for s in steps if geometry_views(project, s)]
+    if not steps:
+        raise BuildError("No step has views for the model. Label at least a front, side or top view.")
+
+    results: list[StepResult] = []
+    all_warnings: list[str] = []
+    model = None
+    for i, st in enumerate(steps):
+        if progress:
+            progress(f"Step {i + 1}/{len(steps)}: {st.name}")
+        key = step_key(project, st)
+        hit = _cache_get(project, key)
+        if hit:
+            body, warns = hit
+            results.append(StepResult(st.id, st.name, body, list(warns), cached=True))
+        else:
+            warns: list[str] = []
+            try:
+                preps = prepare(project, geometry_views(project, st))
+                resolve_markers(project, {pv.view.id: pv for pv in preps}, warns)
+                body = _step_body(preps, project, warns)
+            except BuildError as ex:
+                raise BuildError(f"Step '{st.name}': {ex}") from ex
+            _cache_put(project, key, body, warns)
+            results.append(StepResult(st.id, st.name, body.copy(), warns))
+        all_warnings += [f"{st.name}: {w}" if len(steps) > 1 else w for w in warns]
+        # A fresh copy: a body straight out of earlier booleans can carry adjusted tolerances that
+        # make the next boolean silently lose material.
+        body = body.copy()
+        if any(abs(o) > 0 for o in st.offset):
+            body = body.translate(cq.Vector(*st.offset))
+        if model is None:
+            if st.op != "add":
+                all_warnings.append(f"{st.name}: the first step can only add material; treated as 'add'.")
+            model = body
+        elif st.op == "add":
+            model = model.fuse(body).clean()
+        elif st.op == "cut":
+            model = model.cut(body).clean()
+        else:
+            model = _robust_intersect(model, body, 50.0, all_warnings)
+        if not model.Solids():
+            raise BuildError(f"After step '{st.name}' nothing is left. Check its kind (add/cut) and position.")
+
+    solids = model.Solids()
     shape = cq.Compound.makeCompound(solids) if len(solids) > 1 else solids[0]
     if len(solids) > 1:
-        warnings.append(f"The result is {len(solids)} separate pieces; views may disagree about where things are.")
-
+        all_warnings.append(f"The result is {len(solids)} separate pieces.")
     if project.settings.fillet > 0:
         try:
             rounded = shape.fillet(project.settings.fillet, shape.Edges())
@@ -492,9 +928,9 @@ def build_report(project: Project) -> BuildResult:
             else:
                 raise ValueError("invalid result")
         except Exception:
-            warnings.append(f"Edge rounding of {project.settings.fillet:g} mm failed (some edges are too "
-                            "short or too tight for that radius); the model is shown without it.")
-    return BuildResult(shape, warnings)
+            all_warnings.append(f"Edge rounding of {project.settings.fillet:g} mm failed (some edges are too "
+                                "short or too tight for that radius); the model is shown without it.")
+    return BuildResult(shape, all_warnings, results)
 
 
 def build(project: Project) -> cq.Shape:
@@ -529,5 +965,11 @@ def volume(shape: cq.Shape, tolerance: float = 0.01) -> float:
 
 
 def bbox(shape: cq.Shape):
-    b = shape.BoundingBox()
-    return b.xlen, b.ylen, b.zlen
+    """Tight bounding box size (x, y, z) in mm. (The quick box OpenCASCADE gives by default can be
+    a millimetre or more too big around B-spline surfaces.)"""
+    from OCP.Bnd import Bnd_Box
+    from OCP.BRepBndLib import BRepBndLib
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(shape.wrapped, box, False, False)
+    x0, y0, z0, x1, y1, z1 = box.Get()
+    return x1 - x0, y1 - y0, z1 - z0

@@ -72,8 +72,12 @@ def main(out):
         cv2.line(img, (60, cy), (840, cy), 120, 1)
         name = f"section_{ang:03d}"
         cv2.imwrite(f"{out}/{name}.png", img)
+        # The station angle comes from a section line drawn on the front view, from the centre
+        # outward (clockwise from 12 o'clock), not from a typed number.
+        a = math.radians(ang)
+        line = [c, c, c + 300 * math.sin(a), c - 300 * math.cos(a)]
         views.append(View(f"{out}/{name}.png", "section", f"Section {ang}°", section_plane="side",
-                          axis=[60, cy, 840, cy], section_mode="loft", station=float(ang),
+                          axis=[60, cy, 840, cy], section_mode="loft", parent=views[0].id, marker=line,
                           dimensions=[
                               Dimension(x0, y_in - th * k - 40, x1, y_in - th * k - 40, w, "h", "width"),
                               Dimension(x1 + 40, y_in, x1 + 40, y_in - th * k, th, "v", "thickness"),

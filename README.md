@@ -9,6 +9,8 @@ Exports **STL** (printing) and **STEP** (any CAD program).
 
 ![Tapered ring: four lofted sections around the ring axis, following an oval finger hole](docs/tapered_demo.png)
 
+![Signet ring built in three steps: band, head, stone seat cut](docs/signet_demo.png)
+
 ## Install (Fedora)
 
 ```bash
@@ -24,6 +26,39 @@ Works with Python 3.10 to 3.14.
 
 ## How to use it
 
+### Steps: build the model one sketch set at a time
+
+The tree on the left is the model's history. Each **step** is a set of drawings that makes one
+body, which is **added** to, **cut** from, or **intersected** with everything above it:
+
+```
+1. Band [add]          front view + revolved section
+2. Head [add]          front, side, top of the signet plate
+3. Stone seat [cut]    top + front of the seat
+```
+
+- **+ Step** (or Steps ▸ Add images to a new step) starts the next step; **+ Images** adds drawings
+  to the selected step. ▲ ▼ reorder steps; untick *Include this step* to try the model without it.
+- Mark the model's centre in each drawing with the **Origin** tool (e.g. the ring's centre), so a
+  step drawn on its own sheet lands in the right place. *Move X/Y/Z* nudges a whole step.
+- **Build to here** builds only up to the selected step.
+- Every step is cached (in memory and in `.sketchcad_cache/` next to the project). Editing a
+  drawing rebuilds only its step; the rest is reused, also after reopening the project.
+
+### Linked sections and details
+
+- **Section line** (on a main view): drag the cutting line, then pick the section drawing (or add
+  a new one). The section is listed under that view in the tree. For a loft around the ring, drag
+  from the centre outward: the line's direction sets the section's angle. For a straight loft, the
+  line's position sets the station. Move the line and the model follows.
+- **Detail circle** (on a main view): drag from the centre outward around the area a detail
+  drawing enlarges, then pick the detail. On the detail drawing, draw the **Detail boundary**
+  circle around the same area. The detail's lines replace the main view's lines inside the
+  circle, and its dimensions count as if they were drawn on the main view. Draw small features
+  big, once, and they're exact.
+
+### Drawing and dimensioning
+
 1. **Add images** (toolbar). One drawing per image works best. Files named `front`, `side`,
    `top` or `section` are labelled automatically; otherwise set **Kind** on the right.
 2. Check the **orange tint**: that's the shape the program read from your lines.
@@ -38,9 +73,15 @@ Works with Python 3.10 to 3.14.
      (`corners` keeps deliberate corners and straight runs, `smooth` makes one flowing curve,
      `lines` follows the pixels with straight segments), **Smoothing** (how much pen wobble to
      iron out) and **Corner angle** (how sharp a turn must be to stay a corner).
-3. **Dimension** (tool 2): drag between two points and type the real size in mm.
+3. **Dimension**: drag between two points and type the real size in mm.
    Nearly-horizontal drags measure horizontal distance, nearly-vertical ones vertical; hold
    Shift to snap. Double-click a row in the list to edit it.
+   - **Ø** (diameter): drag across a circle edge to edge, at any angle. Sets its width *and*
+     height at once.
+   - **R** (radius): drag from the centre to the edge.
+   - **Angle**: drag from the corner along one arm, then click on the other arm. An angle fixes
+     the proportions of a direction that has no length dimension (e.g. a top view whose depth
+     isn't dimensioned but whose taper angle is).
 4. **Sections** (set **Section plane** to the view the cut is drawn like):
    - **revolve**: draw the **Revolve axis** (tool 4) along the centre line; the profile is spun
      360° around it. Good for plain bands.
@@ -103,7 +144,10 @@ python examples/make_ring_example.py examples/ring   # generate the demo drawing
 - Views are combined by intersection, so a hollow or groove that no view shows as an outline
   (for example an inside pocket you only drew with dashed hidden lines) won't appear. Sections
   with a revolve axis are the way to get grooves and profiles into round parts.
-- **Detail** and **reference** views are stored but don't shape the model yet.
+- **Reference** views are stored but don't shape the model.
+- Views that agree within about 0.5% of their size are treated as the same edge and don't trim
+  each other (two drawings of one edge never match exactly, and trimming by drawing noise
+  trips up the CAD kernel).
 - Edge rounding works on simple parts; on lofted or spline-heavy shapes the kernel often can't
   round every edge, and the model is shown unrounded with a warning.
 - Dimensions set lengths along an axis; angles, radii and diameters-as-circles aren't separate
