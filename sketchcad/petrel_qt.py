@@ -297,16 +297,23 @@ def insignia_svg(ink: str = C["bone"]) -> str:
 
 def insignia_pixmap(height: int, ink: str = C["bone"]):
     """The insignia rendered at a given height in pixels (keeps its proportions)."""
-    from PySide6.QtCore import QByteArray, QRectF, Qt
-    from PySide6.QtGui import QPainter, QPixmap
-    from PySide6.QtSvg import QSvgRenderer
-    r = QSvgRenderer(QByteArray(insignia_svg(ink).encode()))
+    from PySide6.QtCore import QByteArray, QPointF, QRectF, Qt
+    from PySide6.QtGui import QColor, QPainter, QPen, QPixmap, QPolygonF
     w = round(height * 1513 / 1314)
     pm = QPixmap(w, height)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
-    r.render(p, QRectF(0, 0, w, height))
+    try:
+        from PySide6.QtSvg import QSvgRenderer
+        QSvgRenderer(QByteArray(insignia_svg(ink).encode())).render(p, QRectF(0, 0, w, height))
+    except ImportError:
+        # Builds without QtSvg (TubeCam's Windows app): the triangle and speed line alone.
+        lw = max(1.0, height * 0.055)
+        p.setPen(QPen(QColor(ink), lw))
+        p.setBrush(Qt.NoBrush)
+        p.drawPolygon(QPolygonF([QPointF(w / 2, lw), QPointF(w - lw, height - lw), QPointF(lw, height - lw)]))
+        p.drawLine(QPointF(w * 0.02, height * 0.80), QPointF(w * 0.80, height * 0.76))
     p.end()
     return pm
 
