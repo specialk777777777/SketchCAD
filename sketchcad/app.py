@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QGraphicsPixmapItem,
                                QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem,
                                QGraphicsView, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-                               QLineEdit, QListWidget, QMainWindow, QMessageBox,
+                               QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
                                QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
                                QScrollArea, QStackedWidget, QTreeWidget, QTreeWidgetItem, QMenu,
                                QInputDialog,
@@ -30,9 +30,10 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
 from .model import (BLEND_MODES, FIT_MODES, SECTION_MODES, SECTION_PLANES, STEP_OPS, VIEW_KINDS,
                     Dimension, Project, Relief, Settings, Step, View)
 from .curves import fit_outline
+from . import petrel_qt as P
 from .silhouette import outlines
 
-DIM_COLOR = QColor(220, 40, 40)
+DIM_COLOR = QColor(P.C["red"])
 AXIS_COLOR = QColor(30, 120, 220)
 CROP_COLOR = QColor(20, 160, 90)
 OUTLINE_COLOR = QColor(255, 140, 0)
@@ -211,7 +212,8 @@ class Canvas(QGraphicsView):
         self.setScene(QGraphicsScene(self))
         self.setRenderHints(self.renderHints())
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
-        self.setBackgroundBrush(QColor(60, 60, 64))
+        self.setBackgroundBrush(QColor(P.C["glass"]))
+        self.setFrameShape(QGraphicsView.NoFrame)
         self.tool = "pan"
         self.view: View | None = None
         self.image_item: QGraphicsPixmapItem | None = None
@@ -363,7 +365,7 @@ class Canvas(QGraphicsView):
                     ar.setZValue(3)
                     self.overlay_items += [it, ar, self._label(f"section: {name}", LINK_COLOR, QPointF(x2, y2), "right")]
         for i, d in enumerate(v.dimensions):
-            col = QColor(255, 200, 0) if i == self.selected_dim else DIM_COLOR
+            col = QColor(P.C["amber"]) if i == self.selected_dim else DIM_COLOR
             self.overlay_items += self._draw_dim(d, col, lw)
 
     # depth maps
@@ -663,7 +665,7 @@ class Preview3D(QWidget):
             import pyqtgraph.opengl as gl  # noqa: F401
             self._gl_mod = gl
             self.gl = gl.GLViewWidget()
-            self.gl.setBackgroundColor((45, 45, 50))
+            self.gl.setBackgroundColor(P.C["glass"])
             self.gl.setCameraPosition(distance=60, elevation=25, azimuth=40)
             lay.addWidget(self.gl, 1)
         except Exception as ex:  # pragma: no cover - depends on the machine's OpenGL
@@ -678,11 +680,16 @@ class Preview3D(QWidget):
 
     def show_issues(self, issues):
         self.issues.clear()
-        icons = {"error": "⛔", "warning": "⚠️", "info": "ℹ️"}
+        icons = {"error": "■ ОШИБКА ·", "warning": "▲ ВНИМАНИЕ ·", "info": "· "}
+        tint = {"error": P.C["alarm"], "warning": P.C["amber"], "info": P.C["label"]}
         for i in issues:
-            self.issues.addItem(f"{icons.get(i.level, '')} {(i.view + ': ') if i.view else ''}{i.message}")
+            item = QListWidgetItem(f"{icons.get(i.level, '')} {(i.view + ': ') if i.view else ''}{i.message}")
+            item.setForeground(QColor(tint.get(i.level, P.C["bone"])))
+            self.issues.addItem(item)
         if not issues:
-            self.issues.addItem("✅ Drawing check: nothing missing or contradictory found.")
+            item = QListWidgetItem("● НОРМА · Drawing check: nothing missing or contradictory found.")
+            item.setForeground(QColor(P.C["go"]))
+            self.issues.addItem(item)
 
     def show_mesh(self, verts: np.ndarray, faces: np.ndarray, size_text: str):
         self.info.setText(size_text)
@@ -694,7 +701,7 @@ class Preview3D(QWidget):
         c = (verts.min(0) + verts.max(0)) / 2
         md = gl.MeshData(vertexes=verts - c, faces=faces)
         self.mesh_item = gl.GLMeshItem(meshdata=md, smooth=False, shader="shaded",
-                                       color=(0.85, 0.7, 0.3, 1.0), drawEdges=False)
+                                       color=(0.95, 0.66, 0.23, 1.0), drawEdges=False)
         self.gl.addItem(self.mesh_item)
         ext = float(np.ptp(verts, axis=0).max())
         if self.grid is not None:
@@ -782,14 +789,15 @@ class MainWindow(QMainWindow):
         self.canvas.drawn.connect(self.on_drawn)
         self.preview = Preview3D()
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.canvas, "Drawing")
-        self.tabs.addTab(self.preview, "3D model")
+        self.tabs.addTab(self.canvas, "01  " + P.nameplate("Drawing", "Чертёж"))
+        self.tabs.addTab(self.preview, "02  " + P.nameplate("3D model", "Модель"))
 
         self.side = self._build_side_panel()
         side_scroll = QScrollArea()
         side_scroll.setWidget(self.side)
         side_scroll.setWidgetResizable(True)
-        side_scroll.setMinimumWidth(340)
+        side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        side_scroll.setMinimumWidth(max(340, self.side.minimumSizeHint().width() + 14))
         split = QSplitter()
         split.addWidget(left)
         split.addWidget(self.tabs)
@@ -813,6 +821,15 @@ class MainWindow(QMainWindow):
         tb = QToolBar("Main")
         tb.setMovable(False)
         self.addToolBar(tb)
+        brand = QLabel()
+        brand.setPixmap(P.insignia_pixmap(22))
+        brand.setContentsMargins(6, 0, 6, 0)
+        tb.addWidget(brand)
+        name = QLabel("SKETCHCAD")
+        name.setObjectName("brand")
+        name.setContentsMargins(0, 0, 12, 0)
+        tb.addWidget(name)
+        tb.addSeparator()
 
         def act(text, slot, shortcut=None, tip=None):
             a = QAction(text, self)
@@ -889,6 +906,7 @@ class MainWindow(QMainWindow):
         tb.addAction(act("Model settings", self.model_settings, tip="Loft blending, edge rounding, export accuracy"))
         self.build_action = act("Build 3D model", self.build_model, "Ctrl+B")
         tb.addAction(self.build_action)
+        tb.widgetForAction(self.build_action).setObjectName("primary")
         tb.addAction(act("Export STL", lambda: self.export("stl")))
         tb.addAction(act("Export STEP", lambda: self.export("step")))
         tb.addAction(act("Open in viewer", self.open_in_viewer, tip="Open the model in your default STL viewer"))
@@ -903,7 +921,7 @@ class MainWindow(QMainWindow):
     def _build_step_panel(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        box = QGroupBox("Step")
+        box = QGroupBox(P.nameplate("Step", "Шаг"))
         f = QFormLayout(box)
         self.s_name = QLineEdit()
         self.s_name.editingFinished.connect(self.on_step_props)
@@ -932,7 +950,7 @@ class MainWindow(QMainWindow):
                       "steps line up; use Move only for a final nudge. Changing a step rebuilds only that "
                       "step: the others are reused.")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: gray")
+        hint.setObjectName("note")
         f.addRow(hint)
         lay.addWidget(box)
         b = QPushButton("Delete step (its drawings move to the first step)")
@@ -944,7 +962,7 @@ class MainWindow(QMainWindow):
     def _build_view_panel(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        box = QGroupBox("View")
+        box = QGroupBox(P.nameplate("View", "Вид"))
         f = QFormLayout(box)
         self.f_step = QComboBox()
         self.f_step.setToolTip("Which build step this drawing belongs to")
@@ -965,7 +983,7 @@ class MainWindow(QMainWindow):
         self.f_plane.currentIndexChanged.connect(self.on_props)
         self.f_help = QLabel()
         self.f_help.setWordWrap(True)
-        self.f_help.setStyleSheet("color: gray")
+        self.f_help.setObjectName("note")
         self.f_use = QCheckBox("Use in 3D model")
         self.f_flip_h = QCheckBox("Mirror left/right")
         self.f_flip_v = QCheckBox("Mirror up/down")
@@ -1040,7 +1058,7 @@ class MainWindow(QMainWindow):
         f.addRow(row)
         lay.addWidget(box)
 
-        dbox = QGroupBox("Dimensions (mm)")
+        dbox = QGroupBox(P.nameplate("Dimensions, mm", "Размеры"))
         dl = QVBoxLayout(dbox)
         self.dim_table = QTableWidget(0, 3)
         self.dim_table.setHorizontalHeaderLabels(["Label", "Value", "Measures"])
@@ -1062,7 +1080,7 @@ class MainWindow(QMainWindow):
                       "Every dimension is met exactly; the drawing fills in the rest. Angles fix the "
                       "proportions of a direction that has no length dimension.")
         hint.setWordWrap(True)
-        hint.setStyleSheet("color: gray")
+        hint.setObjectName("note")
         dl.addWidget(hint)
         self.dim_table.setMinimumHeight(110)
         self.dim_table.setMaximumHeight(190)
@@ -1078,7 +1096,7 @@ class MainWindow(QMainWindow):
         return w
 
     def _build_relief_box(self) -> QWidget:
-        box = QGroupBox("Depth maps (relief, filigree, engraving)")
+        box = QGroupBox(P.nameplate("Depth maps", "Рельеф"))
         lay = QVBoxLayout(box)
         self.r_list = QListWidget()
         self.r_list.setMaximumHeight(70)
@@ -1114,7 +1132,7 @@ class MainWindow(QMainWindow):
         self.r_opacity.setSuffix(" %")
         self.r_opacity.valueChanged.connect(self.on_relief_props)
         self.r_size = QLabel()
-        self.r_size.setStyleSheet("color: gray")
+        self.r_size.setObjectName("note")
         self.r_fit = QPushButton("Fit to outline")
         self.r_fit.setToolTip("Centre the depth map on this drawing's outline and size it to fit inside")
         self.r_fit.clicked.connect(self.fit_relief)
@@ -1964,9 +1982,32 @@ class MainWindow(QMainWindow):
         e.accept()
 
 
+# SketchCAD's own rules on top of the PETREL base stylesheet
+EXTRA_QSS = f"""
+QToolBar QToolButton#primary {{ background: {P.C['red']}; color: {P.C['bone_hi']}; border: 1px solid {P.C['red_lo']};
+    border-bottom: 2px solid {P.C['red_lo']}; font-weight: 600; padding: 4px 12px; }}
+QToolBar QToolButton#primary:hover {{ background: {P.C['red_hi']}; }}
+QToolBar QToolButton#primary:disabled {{ background: {P.C['raised']}; color: {P.C['dim']}; }}
+QTreeWidget {{ font-size: 9pt; }}
+"""
+
+
+def _icon_glyph(p, r):
+    """The app icon's glyph: a ring (front view) over a drafting baseline, in bone and amber."""
+    p.setBrush(Qt.NoBrush)
+    p.setPen(QPen(QColor(P.C["bone"]), r.width() * 0.11))
+    d = r.width() * 0.62
+    p.drawEllipse(QPointF(r.center().x(), r.center().y() + r.height() * 0.05), d / 2, d / 2)
+    p.setPen(QPen(QColor(P.C["amber"]), r.width() * 0.04))
+    y = r.bottom() - r.height() * 0.02
+    p.drawLine(QPointF(r.left() + r.width() * 0.1, y), QPointF(r.right() - r.width() * 0.1, y))
+
+
 def run(project_path: str | None = None) -> int:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setApplicationName("SketchCAD")
+    P.apply(app, EXTRA_QSS)
+    app.setWindowIcon(QIcon(P.app_icon(_icon_glyph)))
     w = MainWindow(project_path)
     w.show()
     return app.exec()
