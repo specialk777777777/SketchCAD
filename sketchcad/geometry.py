@@ -13,7 +13,8 @@ Bodies, one per view or loft group, all intersected:
 Every view trims the result to what it shows (views that agree within drawing noise are
 skipped). That makes one step's body. Steps are then added, cut or intersected in order, each
 step's body cached by a fingerprint of its drawings so only edited steps are rebuilt.
-Optionally all edges are rounded at the end.
+Optionally all edges are rounded at the end. Depth maps are projected onto the finished
+model, or (per map) right after their own step.
 """
 from __future__ import annotations
 
@@ -89,6 +90,9 @@ class BuildResult:
     shape: cq.Shape
     warnings: list[str]
     steps: list[StepResult] = field(default_factory=list)
+    # With depth maps applied: the final model as a triangle mesh (verts Nx3, faces Mx3).
+    # `shape` is then the smooth B-rep without the relief (used for STEP).
+    relief_mesh: tuple | None = None
 
 
 def _orient_px(view: View, pts: np.ndarray, shape) -> np.ndarray:
@@ -807,7 +811,9 @@ def step_key(project: Project, step: Step) -> str:
     data = {
         "settings": asdict(project.settings),
         "step": {"op": step.op, "id": step.id},
-        "views": sorted([dict(asdict(v), _img=_file_sig(v.image_path)) for v in related.values()],
+        # Depth maps are applied after the body is built, so they don't change it.
+        "views": sorted([dict({k: x for k, x in asdict(v).items() if k != "reliefs"},
+                              _img=_file_sig(v.image_path)) for v in related.values()],
                         key=lambda d: d["id"]),
         "code": _code_version(),
     }
@@ -879,11 +885,15 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
     results: list[StepResult] = []
     all_warnings: list[str] = []
     model = None
+    final_plans = []    # depth maps applied once to the finished model
+    man = None          # mesh model, once a per-step depth map has been applied
+    tol = project.settings.stl_tolerance
     for i, st in enumerate(steps):
         if progress:
             progress(f"Step {i + 1}/{len(steps)}: {st.name}")
         key = step_key(project, st)
         hit = _cache_get(project, key)
+        preps = None
         if hit:
             body, warns = hit
             results.append(StepResult(st.id, st.name, body, list(warns), cached=True))
@@ -915,12 +925,40 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
             model = _robust_intersect(model, body, 50.0, all_warnings)
         if not model.Solids():
             raise BuildError(f"After step '{st.name}' nothing is left. Check its kind (add/cut) and position.")
+        if man is not None:
+            # A per-step depth map is already in: carry this step's boolean on the mesh too.
+            from .relief import shape_to_manifold
+            if progress:
+                progress(f"Step {i + 1}/{len(steps)}: {st.name} (relief mesh)")
+            b = shape_to_manifold(body, tol)
+            man = man + b if st.op == "add" else (man - b if st.op == "cut" else man ^ b)
+        if any(r.applied and r.enabled for v in project.views_in_step(st) for r in v.reliefs):
+            # Keep where this step's drawings sit (their scale and position) for the depth maps.
+            from .relief import ReliefError, apply_reliefs, plans_for_step, shape_to_manifold
+            if preps is None:
+                preps = prepare(project, geometry_views(project, st))
+                resolve_markers(project, {pv.view.id: pv for pv in preps}, [])
+            plans = plans_for_step(project, st, preps)
+            final_plans += [p for p in plans if p.relief.stage != "step"]
+            now = [p for p in plans if p.relief.stage == "step"]
+            if now:
+                if progress:
+                    progress(f"Step {i + 1}/{len(steps)}: {st.name} (depth maps)")
+                try:
+                    if man is None:
+                        man = shape_to_manifold(model, tol)
+                    man = apply_reliefs(man, now, all_warnings)
+                except (ReliefError, ImportError) as ex:
+                    all_warnings.append(f"{st.name}: depth maps skipped ({ex}).")
 
     solids = model.Solids()
     shape = cq.Compound.makeCompound(solids) if len(solids) > 1 else solids[0]
     if len(solids) > 1:
         all_warnings.append(f"The result is {len(solids)} separate pieces.")
-    if project.settings.fillet > 0:
+    if project.settings.fillet > 0 and man is not None:
+        all_warnings.append("Edge rounding is skipped on a model with a depth map applied per step "
+                            "(set its 'Apply to' to the finished model to keep the rounding).")
+    elif project.settings.fillet > 0:
         try:
             rounded = shape.fillet(project.settings.fillet, shape.Edges())
             if rounded.isValid():
@@ -930,16 +968,37 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
         except Exception:
             all_warnings.append(f"Edge rounding of {project.settings.fillet:g} mm failed (some edges are too "
                                 "short or too tight for that radius); the model is shown without it.")
-    return BuildResult(shape, all_warnings, results)
+    # "Finished model" depth maps go on last, onto the merged (and rounded) model: each is
+    # projected along its drawing's view direction onto whatever surface the whole model shows.
+    if final_plans:
+        from .relief import ReliefError, apply_reliefs, shape_to_manifold
+        if progress:
+            progress(f"Depth maps on the finished model ({len(final_plans)})")
+        try:
+            if man is None:
+                man = shape_to_manifold(shape, tol)
+            man = apply_reliefs(man, final_plans, all_warnings)
+        except (ReliefError, ImportError) as ex:
+            all_warnings.append(f"Depth maps skipped ({ex}).")
+    relief_mesh = None
+    if man is not None:
+        from .relief import from_manifold
+        relief_mesh = from_manifold(man)
+    return BuildResult(shape, all_warnings, results, relief_mesh)
 
 
 def build(project: Project) -> cq.Shape:
     return build_report(project).shape
 
 
-def export(shape: cq.Shape, path: str, tolerance: float = 0.01) -> None:
+def export(shape: cq.Shape, path: str, tolerance: float = 0.01, relief_mesh=None) -> None:
+    """STEP: the B-rep (depth-map relief can't be expressed there). STL: the relief mesh if
+    there is one, else a tessellation of the B-rep."""
     lower = path.lower()
-    if lower.endswith((".step", ".stp")):
+    if lower.endswith(".stl") and relief_mesh is not None:
+        from .relief import write_stl
+        write_stl(path, *relief_mesh)
+    elif lower.endswith((".step", ".stp")):
         cq.exporters.export(cq.Workplane().add(shape), path, exportType="STEP")
     elif lower.endswith(".stl"):
         cq.exporters.export(cq.Workplane().add(shape), path, exportType="STL",

@@ -107,6 +107,46 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
 8. In a dimension, **Ring size** turns a US, UK or EU ring size into the inner diameter.
 9. **Save** keeps everything (images are referenced by path) in a `.json` project file.
 
+### Depth maps: filigree, engraving and texture
+
+![Depth map placed over the head's top view, its settings, and the result](docs/relief_demo.png)
+
+A depth map is a grayscale image where white is high and black is low (for example from
+[depthmapper](https://github.com/specialk777777777/depthmapper)). It goes on a front, side or top
+view and is projected straight along that view's direction onto the model.
+
+1. Select the drawing, then **Add depth map…** in the *Depth maps* box. It is laid over the
+   drawing as a coloured overlay (blue = low, yellow = high), centred and sized to the outline.
+2. Place it with the **Place depth map** tool (`D`): drag to move, **Shift+wheel** to resize,
+   **Ctrl+wheel** to turn (Ctrl+Shift for 5° steps), or type centre, scale and rotation.
+   **Fit to outline** re-centres and re-sizes it. The box shows its size in mm on the model.
+3. Press **Apply**. The placement locks and the next build uses it. **Move again** unlocks it.
+4. Settings, which you can change at any time:
+   - **Height (black→white)**: the height difference across the map, in mm.
+   - **Base plane height**: where black sits relative to the surface. 0 keeps black on the
+     surface and raises the light parts. A negative value sinks the base in, so dark parts
+     become engraving. For example height 0.4 with base −0.1 raises the pattern 0.3 mm above
+     the surface and engraves the background 0.1 mm.
+   - **Invert**, **Smooth** (blur, in depth-map pixels), **Detail** (sample spacing in mm),
+     **Project onto the far side**, **Use in model**. A transparent PNG leaves its clear parts
+     untouched.
+
+**Apply to** picks when a map goes on:
+- **finished model** (default): last, after every step is merged and edges are rounded.
+- **its own step**: right after its drawing's step, so later steps act on the relief (a stone
+  seat cut goes cleanly through the filigree, an add-on sits on top of it). Edge rounding is
+  skipped when any map is applied this way.
+
+Each sample is raised or sunk along the projection direction from whatever surface the
+model shows there, so curved surfaces work. Applied to the finished model, a map over a stone
+seat also shapes the seat's floor (keep it black there with base plane 0, or apply it to its own
+step, to leave the seat alone). Changing or
+moving a depth map never rebuilds a step's body, only the relief.
+
+The model with relief is a fine triangle mesh, so **STL export carries the relief**. STEP holds
+the smooth model without it (a CAD solid can't hold millions of tiny facets usefully).
+`python examples/make_filigree_signet.py examples/filigree` makes the example above.
+
 ### How views are oriented
 
 | View | Image right | Image up | Looks along |
@@ -153,8 +193,9 @@ python examples/make_ring_example.py examples/ring   # generate the demo drawing
   round every edge, and the model is shown unrounded with a warning.
 - Dimensions set lengths along an axis; angles, radii and diameters-as-circles aren't separate
   dimension types yet (draw a diameter as a straight dimension across the circle).
-- Depth-map relief (filigree, engraving) has a hook in `sketchcad/relief.py` for the
-  [depthmapper](https://github.com/specialk777777777/depthmapper) project but isn't built yet.
+- Depth maps are projected straight along one view direction, so on steep sides (a ring
+  band's flanks seen from the top) the pattern stretches. Wrapping a map around a band isn't
+  built yet.
 - No undo yet; delete and redraw a dimension instead.
 
 ## Development

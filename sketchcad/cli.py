@@ -9,6 +9,8 @@ from __future__ import annotations
 import argparse
 import sys
 
+import numpy as np
+
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
@@ -33,10 +35,20 @@ def main(argv=None):
         for st in res.steps:
             print(f"  step {st.name}: {'reused from cache' if st.cached else 'built'}", file=sys.stderr)
         shape = res.shape
-        x, y, z = bbox(shape)
-        print(f"model size: {x:.2f} x {y:.2f} x {z:.2f} mm, volume {volume(shape):.1f} mm^3")
+        if res.relief_mesh is not None:
+            from .relief import mesh_volume
+            v, f = res.relief_mesh
+            x, y, z = np.ptp(v, axis=0)
+            print(f"model size with depth maps: {x:.2f} x {y:.2f} x {z:.2f} mm, "
+                  f"volume {mesh_volume(v, f):.1f} mm^3 ({len(f)} triangles)")
+        else:
+            x, y, z = bbox(shape)
+            print(f"model size: {x:.2f} x {y:.2f} x {z:.2f} mm, volume {volume(shape):.1f} mm^3")
         for o in a.out:
-            export(shape, o, tolerance=proj.settings.stl_tolerance)
+            if res.relief_mesh is not None and o.lower().endswith((".step", ".stp")):
+                print("note: STEP holds the model without depth-map relief; use STL for the relief.",
+                      file=sys.stderr)
+            export(shape, o, tolerance=proj.settings.stl_tolerance, relief_mesh=res.relief_mesh)
             print("wrote", o)
         return 0
     from .app import run

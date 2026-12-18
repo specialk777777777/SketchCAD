@@ -82,6 +82,33 @@ class Dimension:
 
 
 @dataclass
+class Relief:
+    """A depth map laid over a drawing and projected straight onto the model along that
+    drawing's viewing direction. White is high: the surface moves by
+    offset + height * brightness (mm), so with offset 0 black stays on the surface and white
+    rises by `height`; a negative offset sinks the dark parts in (engraving)."""
+    image_path: str
+    x: float = 0.0            # centre of the depth map on the drawing (drawing pixels)
+    y: float = 0.0
+    scale: float = 1.0        # drawing pixels per depth-map pixel
+    rotation: float = 0.0     # degrees, counter-clockwise on screen
+    height: float = 0.3       # mm from black to white
+    offset: float = 0.0       # mm: where black sits relative to the surface (- = below)
+    invert: bool = False      # treat dark as high
+    blur: float = 0.0         # depth-map pixels of smoothing
+    resolution: float = 0.03  # mm between relief samples
+    from_back: bool = False   # project onto the far side instead
+    # "final": onto the finished model, after every step is merged (and edges rounded);
+    # "step": right after its own step, so later steps (cuts, add-ons) act on the relief.
+    stage: str = "final"
+    applied: bool = False     # placed and confirmed: used by the build
+    enabled: bool = True
+    opacity: float = 0.5      # overlay transparency on screen
+    name: str = ""
+    id: str = field(default_factory=new_id)
+
+
+@dataclass
 class View:
     image_path: str
     kind: str = "front"
@@ -118,6 +145,7 @@ class View:
     boundary: Optional[list[float]] = None
     # Model origin (0, 0) in this image, [x, y] pixels; None = centre of the outline
     origin: Optional[list[float]] = None
+    reliefs: list[Relief] = field(default_factory=list)
 
     def effective_section_mode(self) -> str:
         if self.kind != "section":
@@ -182,6 +210,8 @@ class Project:
             if base:
                 try:
                     d["image_path"] = os.path.relpath(v.image_path, base)
+                    for r in d["reliefs"]:
+                        r["image_path"] = os.path.relpath(r["image_path"], base)
                 except ValueError:
                     pass
             out["views"].append(d)
@@ -201,6 +231,11 @@ class Project:
         known = set(View.__dataclass_fields__)
         for vd in data.get("views", []):
             vd = {k: v for k, v in vd.items() if k in known}
+            rk = set(Relief.__dataclass_fields__)
+            rels = [Relief(**{k: x for k, x in r.items() if k in rk}) for r in vd.pop("reliefs", [])]
+            for r in rels:
+                if not os.path.isabs(r.image_path):
+                    r.image_path = os.path.normpath(os.path.join(base, r.image_path))
             dk = set(Dimension.__dataclass_fields__)
             dims = [Dimension(**{k: x for k, x in d.items() if k in dk}) for d in vd.pop("dimensions", [])]
             if data.get("version", 1) < 2 and not vd.get("smooth", True):
@@ -208,7 +243,7 @@ class Project:
             ip = vd["image_path"]
             if not os.path.isabs(ip):
                 vd["image_path"] = os.path.normpath(os.path.join(base, ip))
-            views.append(View(dimensions=dims, **vd))
+            views.append(View(dimensions=dims, reliefs=rels, **vd))
         sknown = set(Settings.__dataclass_fields__)
         settings = Settings(**{k: v for k, v in data.get("settings", {}).items() if k in sknown})
         tknown = set(Step.__dataclass_fields__)

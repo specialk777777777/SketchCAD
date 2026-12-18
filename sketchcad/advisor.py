@@ -7,6 +7,8 @@ Each finding is an Issue with a level:
 """
 from __future__ import annotations
 
+import os
+
 from dataclasses import dataclass
 
 import cv2
@@ -48,6 +50,18 @@ def check(project: Project) -> list[Issue]:
                                     "around the same area on this image, so it can be lined up."))
         if v.parent and not project.view_by_id(v.parent):
             issues.append(Issue("warning", name, "It's linked to a view that was removed."))
+        for r in v.reliefs:
+            rn = f"Depth map '{r.name or os.path.basename(r.image_path)}'"
+            if not os.path.isfile(r.image_path):
+                issues.append(Issue("warning", name, f"{rn}: the image file is missing ({r.image_path})."))
+            elif v.kind not in ("front", "side", "top") or not v.use_in_model:
+                issues.append(Issue("warning", name, f"{rn} is ignored: depth maps go on a front, side or top "
+                                    "view that is used in the model."))
+            elif r.enabled and not r.applied:
+                issues.append(Issue("info", name, f"{rn} isn't applied yet, so the build leaves it out. "
+                                    "Press Apply once it's in place."))
+            elif r.enabled and r.height == 0 and r.offset == 0:
+                issues.append(Issue("info", name, f"{rn} has zero height and offset, so it changes nothing."))
         if v.kind == "section" and v.section_mode == "loft" and not v.parent:
             issues.append(Issue("info", name, f"Loft station is typed in ({v.station:g}). Drawing a section "
                                 "line on the main view sets it for you and keeps it in sync."))

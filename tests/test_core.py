@@ -1,3 +1,4 @@
+import math
 import os
 import subprocess
 import sys
@@ -172,3 +173,55 @@ def test_detail_drawing_is_spliced_into_its_parent(tmp_path):
     # The notch (detail x 90..150, y 150..210 -> parent x 230..250, y 50..70) is now empty.
     assert plain[60, 245] == 255 and spliced[60, 245] == 0
     assert spliced[150, 150] == 255
+
+
+def test_depth_map_relief(tmp_path):
+    """A filigree depth map on the signet head's top view: raised parts add material and lift the
+    top by `height`, a sunk base plane removes material (applied to the finished model, so the
+    seat floor too), and moving the depth map doesn't rebuild any step body."""
+    subprocess.check_call([sys.executable, os.path.join(ROOT, "examples", "make_filigree_signet.py"),
+                           str(tmp_path)])
+    from sketchcad.geometry import bbox, build_report, export, volume
+    from sketchcad.relief import mesh_volume, relief_affine, relief_corners
+    p = Project.load(str(tmp_path / "signet.sketchcad.json"))
+    top = next(v for v in p.views if v.reliefs)
+    r = top.reliefs[0]
+    assert r.applied and os.path.isabs(r.image_path)
+    # Placement maths: the centre pixel lands on (x, y); corners turn counter-clockwise on screen.
+    a = relief_affine(r, (400, 480))
+    assert a @ [239.5, 199.5, 1] == pytest.approx([r.x, r.y])
+    r.resolution = 0.06
+    assert r.stage == "step"         # the example applies it before the seat cut
+    r.stage = "final"
+
+    r.offset, r.height = 0.0, 0.4
+    raised = build_report(p)
+    base_vol = volume(raised.shape)
+    v, f = raised.relief_mesh
+    assert np.ptp(v[:, 2]) == pytest.approx(bbox(raised.shape)[2] + 0.4, abs=0.03)
+    assert mesh_volume(v, f) > base_vol + 3
+
+    r.x += 5          # moving the map: step bodies are reused, only the relief is redone
+    moved = build_report(p)
+    assert all(s.cached for s in moved.steps)
+
+    r.offset, r.height = -0.2, 0.0   # base plane sunk 0.2 mm over the whole footprint
+    sunk = build_report(p)
+    v2, f2 = sunk.relief_mesh
+    assert np.ptp(v2[:, 2]) == pytest.approx(bbox(sunk.shape)[2] - 0.2, abs=0.03)
+    # Applied to the finished model: the whole 12 x 10 mm ellipse sinks, the seat's floor too.
+    assert mesh_volume(v2, f2) == pytest.approx(base_vol - 0.2 * math.pi * 6 * 5, rel=0.15, abs=3)
+    # Applied to its own step instead: the later seat cut removes the sunk floor again, so less
+    # is taken away (the Ø6 seat area is spared).
+    r.stage = "step"
+    per_step = build_report(p)
+    v3, f3 = per_step.relief_mesh
+    assert mesh_volume(v3, f3) == pytest.approx(mesh_volume(v2, f2) + 0.2 * math.pi * 9, abs=2)
+    r.stage = "final"
+    out = tmp_path / "relief.stl"
+    export(sunk.shape, str(out), relief_mesh=sunk.relief_mesh)
+    assert out.stat().st_size == 84 + 50 * len(f2)
+
+    r.applied = False                # not applied yet: the build leaves it out
+    assert build_report(p).relief_mesh is None
+    assert relief_corners(r, (400, 480)).shape == (4, 2)
