@@ -15,7 +15,7 @@ import cv2
 import numpy as np
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QIcon, QImage, QKeySequence,
-                           QPen, QPixmap, QTransform)
+                           QPainterPath, QPen, QPixmap, QTransform)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QGraphicsItem,
                                QGraphicsPixmapItem,
@@ -23,10 +23,13 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QGraphicsView, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
                                QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
+                               QScrollArea,
                                QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
-from .model import SECTION_PLANES, VIEW_KINDS, Dimension, Project, View
-from .silhouette import filled_mask, outlines
+from .model import (BLEND_MODES, FIT_MODES, SECTION_MODES, SECTION_PLANES, VIEW_KINDS, Dimension,
+                    Project, Settings, View)
+from .curves import fit_outline
+from .silhouette import outlines
 
 DIM_COLOR = QColor(220, 40, 40)
 AXIS_COLOR = QColor(30, 120, 220)
@@ -37,8 +40,10 @@ KIND_HELP = {
     "front": "Front view: image right = X (width), image up = Z (height).",
     "side": "Right side view: image right = Y (depth), image up = Z (height).",
     "top": "Top view: image right = X (width), image up = Y (depth, away from you).",
-    "section": "Section: draw the revolve axis to spin the profile 360°, or leave it off to "
-               "extrude it through like a normal view of the chosen plane.",
+    "section": "Section: 'revolve' spins the profile around the axis you draw; 'loft' makes it one "
+               "station of a blend between several sections (around the axis: station = angle, "
+               "clockwise from 12 o'clock in the front view; no axis: station = mm along the "
+               "plane's normal); 'extrude' pushes it straight through.",
     "detail": "Detail view: kept with the project for reference, not used for geometry yet.",
     "reference": "Reference image: not used for geometry.",
 }
@@ -50,6 +55,82 @@ def np_to_qimage(gray: np.ndarray) -> QImage:
 
 
 # ----------------------------------------------------------------------------- dialogs
+UK_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+
+def ring_size_to_diameter(system: int, text: str) -> float | None:
+    """Inner diameter (mm) from a ring size. 0 = US/Canada, 1 = UK/Australia, 2 = EU/ISO."""
+    t = text.strip().upper().replace("½", ".5").replace(" ", "")
+    try:
+        if system == 0:                       # US: 0 -> 11.63 mm, +0.8128 mm per size
+            return round(11.63 + 0.8128 * float(t), 2)
+        if system == 2:                       # ISO 8653: size = inner circumference in mm
+            return round(float(t) / np.pi, 2)
+        half = t.endswith(".5")
+        letter = t.rstrip(".5")[:1]
+        if letter not in UK_LETTERS:
+            return None
+        us = (UK_LETTERS.index(letter) - UK_LETTERS.index("A")) / 2 + 0.5 + (0.25 if half else 0)
+        return round(11.63 + 0.8128 * us, 2)
+    except ValueError:
+        return None
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, parent, st: Settings):
+        super().__init__(parent)
+        self.setWindowTitle("Model settings")
+        f = QFormLayout(self)
+        self.blend = QComboBox()
+        self.blend.addItems(BLEND_MODES)
+        self.blend.setCurrentText(st.blend)
+        self.blend.setToolTip("How a loft changes between your sections:\n"
+                              "catmull-rom: smooth curve through every section (most natural)\n"
+                              "smoothstep: eases in and out of each section, flat at the stations\n"
+                              "linear: straight change from one section to the next")
+        self.loft_smooth = QCheckBox("Smooth loft surface (off = ruled / faceted between steps)")
+        self.loft_smooth.setChecked(st.loft_smooth)
+        self.samples = QSpinBox()
+        self.samples.setRange(8, 120)
+        self.samples.setValue(st.loft_samples)
+        self.samples.setToolTip("Intermediate sections in a loft. More = truer blend, slower build.")
+        self.fillet = QDoubleSpinBox()
+        self.fillet.setRange(0, 50)
+        self.fillet.setDecimals(2)
+        self.fillet.setSuffix(" mm")
+        self.fillet.setValue(st.fillet)
+        self.fillet.setToolTip("Round every edge of the finished model (0 = off)")
+        self.tol = QDoubleSpinBox()
+        self.tol.setRange(0.001, 1)
+        self.tol.setDecimals(3)
+        self.tol.setSingleStep(0.005)
+        self.tol.setSuffix(" mm")
+        self.tol.setValue(st.stl_tolerance)
+        self.tol.setToolTip("Largest gap between the STL triangles and the true surface")
+        self.blob = QDoubleSpinBox()
+        self.blob.setRange(0, 5)
+        self.blob.setDecimals(2)
+        self.blob.setSuffix(" % of image")
+        self.blob.setValue(st.min_area_frac * 100)
+        self.blob.setToolTip("Closed shapes smaller than this are treated as specks and ignored")
+        f.addRow("Loft blending", self.blend)
+        f.addRow(self.loft_smooth)
+        f.addRow("Loft steps", self.samples)
+        f.addRow("Round all edges", self.fillet)
+        f.addRow("STL accuracy", self.tol)
+        f.addRow("Ignore shapes under", self.blob)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        f.addRow(bb)
+
+    def apply(self, st: Settings):
+        st.blend = self.blend.currentText()
+        st.loft_smooth = self.loft_smooth.isChecked()
+        st.loft_samples = self.samples.value()
+        st.fillet = self.fillet.value()
+        st.stl_tolerance = self.tol.value()
+        st.min_area_frac = self.blob.value() / 100
 class DimensionDialog(QDialog):
     def __init__(self, parent, dim: Dimension):
         super().__init__(parent)
@@ -65,7 +146,18 @@ class DimensionDialog(QDialog):
         self.orient.setCurrentIndex("hva".index(dim.orient))
         self.label = QLineEdit(dim.label)
         self.label.setPlaceholderText("optional, e.g. ID, band width")
+        ring = QHBoxLayout()
+        self.ring_sys = QComboBox()
+        self.ring_sys.addItems(["US/CA size", "UK/AU letter", "EU/ISO size (circumference)"])
+        self.ring_size = QLineEdit()
+        self.ring_size.setPlaceholderText("e.g. 7, 7.5, N½, 54")
+        b = QPushButton("→ inner Ø")
+        b.clicked.connect(self._from_ring_size)
+        ring.addWidget(self.ring_sys)
+        ring.addWidget(self.ring_size)
+        ring.addWidget(b)
         f.addRow("Value", self.value)
+        f.addRow("Ring size", ring)
         f.addRow("Measures", self.orient)
         f.addRow("Label", self.label)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -73,6 +165,15 @@ class DimensionDialog(QDialog):
         bb.rejected.connect(self.reject)
         f.addRow(bb)
         self.value.selectAll()
+
+    def _from_ring_size(self):
+        d = ring_size_to_diameter(self.ring_sys.currentIndex(), self.ring_size.text())
+        if d is None:
+            QMessageBox.information(self, "Ring size", "Couldn't read that size.")
+            return
+        self.value.setValue(d)
+        if not self.label.text():
+            self.label.setText(f"ID ({self.ring_size.text().strip()})")
 
     def apply(self, dim: Dimension):
         dim.value = self.value.value()
@@ -97,6 +198,7 @@ class Canvas(QGraphicsView):
         self.view: View | None = None
         self.image_item: QGraphicsPixmapItem | None = None
         self.outline_item: QGraphicsPixmapItem | None = None
+        self.fit_items = []
         self.overlay_items = []
         self._drag_start: QPointF | None = None
         self._rubber = None
@@ -113,6 +215,7 @@ class Canvas(QGraphicsView):
         sc = self.scene()
         sc.clear()
         self.overlay_items = []
+        self.fit_items = []
         self.image_item = self.outline_item = None
         self.view = view
         if view is None:
@@ -126,6 +229,36 @@ class Canvas(QGraphicsView):
         sc.setSceneRect(QRectF(pm.rect()).adjusted(-200, -200, 200, 200))
         self.redraw_overlays()
         QTimer.singleShot(0, lambda: self.image_item and self.fitInView(self.image_item, Qt.KeepAspectRatio))
+
+    def set_fit(self, fitted):
+        """fitted: list of segment lists in image pixel coords (x right, y down)."""
+        sc = self.scene()
+        for it in self.fit_items:
+            sc.removeItem(it)
+        self.fit_items = []
+        if not fitted or self.image_item is None:
+            return
+        size = max(self.image_item.pixmap().width(), self.image_item.pixmap().height())
+        lw = max(1.5, size / 600)
+        colors = {"line": QColor(30, 110, 255), "spline": QColor(0, 170, 90), "loop": QColor(0, 170, 90)}
+        for segs in fitted:
+            for sg in segs:
+                path = QPainterPath(QPointF(*sg.pts[0]))
+                if sg.kind == "line":
+                    path.lineTo(QPointF(*sg.pts[1]))
+                else:
+                    pts = sg.pts if sg.kind == "spline" else np.vstack([sg.pts, sg.pts[:1]])
+                    for p in pts[1:]:
+                        path.lineTo(QPointF(*p))
+                it = sc.addPath(path, QPen(colors[sg.kind], lw))
+                it.setZValue(1.5)
+                self.fit_items.append(it)
+                if sg.kind != "loop":
+                    r = lw * 2.5
+                    dot = sc.addEllipse(sg.pts[0][0] - r, sg.pts[0][1] - r, 2 * r, 2 * r,
+                                        QPen(Qt.NoPen), QBrush(QColor(230, 30, 30)))
+                    dot.setZValue(1.6)
+                    self.fit_items.append(dot)
 
     def set_outline(self, mask: np.ndarray | None):
         if self.outline_item is not None:
@@ -311,8 +444,20 @@ class Preview3D(QWidget):
         except Exception as ex:  # pragma: no cover - depends on the machine's OpenGL
             self.info.setText(f"3D preview unavailable ({ex}). Use 'Open in viewer' after building.")
         lay.addWidget(self.info)
+        self.issues = QListWidget()
+        self.issues.setMaximumHeight(140)
+        self.issues.setWordWrap(True)
+        lay.addWidget(self.issues)
         self.mesh_item = None
         self.grid = None
+
+    def show_issues(self, issues):
+        self.issues.clear()
+        icons = {"error": "⛔", "warning": "⚠️", "info": "ℹ️"}
+        for i in issues:
+            self.issues.addItem(f"{icons.get(i.level, '')} {(i.view + ': ') if i.view else ''}{i.message}")
+        if not issues:
+            self.issues.addItem("✅ Drawing check: nothing missing or contradictory found.")
 
     def show_mesh(self, verts: np.ndarray, faces: np.ndarray, size_text: str):
         self.info.setText(size_text)
@@ -340,20 +485,29 @@ class Preview3D(QWidget):
 
 # ----------------------------------------------------------------------------- background build
 class BuildWorker(QObject):
-    done = Signal(object, object)  # shape, error text
+    done = Signal(object, object)  # shape (or None), list of advisor Issues
 
     def __init__(self, project: Project):
         super().__init__()
         self.project = project
 
     def run(self):
+        from .advisor import Issue, check
+        from .geometry import BuildError, build_report
         try:
-            from .geometry import build
-            self.done.emit(build(self.project), None)
+            issues = check(self.project)
+        except Exception:
+            issues = [Issue("warning", None, "The drawing check itself failed:\n" + traceback.format_exc())]
+        if any(i.level == "error" for i in issues):
+            self.done.emit(None, issues)
+            return
+        try:
+            res = build_report(self.project)
+            issues += [Issue("warning", None, w) for w in res.warnings]
+            self.done.emit(res.shape, issues)
         except Exception as ex:
-            from .geometry import BuildError
             msg = str(ex) if isinstance(ex, BuildError) else traceback.format_exc()
-            self.done.emit(None, msg)
+            self.done.emit(None, issues + [Issue("error", None, msg)])
 
 
 # ----------------------------------------------------------------------------- main window
@@ -381,10 +535,14 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.preview, "3D model")
 
         self.side = self._build_side_panel()
+        side_scroll = QScrollArea()
+        side_scroll.setWidget(self.side)
+        side_scroll.setWidgetResizable(True)
+        side_scroll.setMinimumWidth(340)
         split = QSplitter()
         split.addWidget(self.list)
         split.addWidget(self.tabs)
-        split.addWidget(self.side)
+        split.addWidget(side_scroll)
         split.setStretchFactor(1, 1)
         split.setSizes([200, 900, 330])
         self.setCentralWidget(split)
@@ -418,6 +576,10 @@ class MainWindow(QMainWindow):
             fm.addAction(a)
         fm.addSeparator()
         fm.addAction(act("Quit", self.close, "Ctrl+Q"))
+        mm = self.menuBar().addMenu("&Model")
+        mm.addAction(act("Check drawings", self.check_drawings, "Ctrl+K"))
+        mm.addAction(act("Build 3D model", self.build_model))
+        mm.addAction(act("Model settings…", self.model_settings, "Ctrl+,"))
 
         tb.addAction(act("Add images", self.add_images))
         tb.addAction(act("Save", self.save))
@@ -442,7 +604,13 @@ class MainWindow(QMainWindow):
         self.show_outline.setToolTip("Tint the shape the program reads from this drawing")
         self.show_outline.triggered.connect(self.refresh_outline)
         tb.addAction(self.show_outline)
+        self.show_fit = QAction("Show fitted curves", self, checkable=True, checked=True)
+        self.show_fit.setToolTip("Blue = straight lines, green = curves, red dots = corners the fitter kept sharp")
+        self.show_fit.triggered.connect(self.refresh_outline)
+        tb.addAction(self.show_fit)
         tb.addSeparator()
+        tb.addAction(act("Check drawings", self.check_drawings, tip="List missing sizes, disagreements between views and other problems"))
+        tb.addAction(act("Model settings", self.model_settings, tip="Loft blending, edge rounding, export accuracy"))
         self.build_action = act("Build 3D model", self.build_model, "Ctrl+B")
         tb.addAction(self.build_action)
         tb.addAction(act("Export STL", lambda: self.export("stl")))
@@ -470,9 +638,32 @@ class MainWindow(QMainWindow):
         self.f_flip_h = QCheckBox("Mirror left/right")
         self.f_flip_v = QCheckBox("Mirror up/down")
         self.f_holes = QCheckBox("Inner closed shapes are holes")
-        self.f_smooth = QCheckBox("Smooth curves")
-        for cb in (self.f_use, self.f_flip_h, self.f_flip_v, self.f_holes, self.f_smooth):
+        self.f_follow = QCheckBox("Follow the front view's inner outline")
+        self.f_follow.setToolTip("Around-axis lofts: put each profile's inner edge on the finger hole you drew")
+        for cb in (self.f_use, self.f_flip_h, self.f_flip_v, self.f_holes, self.f_follow):
             cb.toggled.connect(self.on_props)
+        self.f_mode = QComboBox()
+        self.f_mode.addItems(SECTION_MODES)
+        self.f_mode.currentIndexChanged.connect(self.on_props)
+        self.f_station = QDoubleSpinBox()
+        self.f_station.setRange(-10000, 10000)
+        self.f_station.setDecimals(2)
+        self.f_station.valueChanged.connect(self.on_props)
+        self.f_fit = QComboBox()
+        self.f_fit.addItems(FIT_MODES)
+        self.f_fit.setToolTip("corners: keep sharp corners and straight runs, smooth curves elsewhere\n"
+                              "smooth: one flowing curve, rounds every corner\n"
+                              "lines: straight segments only")
+        self.f_fit.currentIndexChanged.connect(self.on_props)
+        self.f_smoothing = QSpinBox()
+        self.f_smoothing.setRange(0, 10)
+        self.f_smoothing.setToolTip("How much pen wobble to iron out. 0 = follow every bump.")
+        self.f_corner = QSpinBox()
+        self.f_corner.setRange(10, 150)
+        self.f_corner.setSuffix("°")
+        self.f_corner.setToolTip("A turn sharper than this is kept as a real corner")
+        for sp in (self.f_smoothing, self.f_corner):
+            sp.valueChanged.connect(self.on_props)
         self.f_thresh = QSpinBox()
         self.f_thresh.setRange(0, 254)
         self.f_thresh.setSpecialValueText("auto")
@@ -490,12 +681,17 @@ class MainWindow(QMainWindow):
         f.addRow("Name", self.f_name)
         f.addRow("Kind", self.f_kind)
         f.addRow("Section plane", self.f_plane)
+        f.addRow("Section makes", self.f_mode)
+        f.addRow("Loft station", self.f_station)
+        f.addRow(self.f_follow)
         f.addRow(self.f_help)
         f.addRow(self.f_use)
         f.addRow(self.f_flip_h)
         f.addRow(self.f_flip_v)
         f.addRow(self.f_holes)
-        f.addRow(self.f_smooth)
+        f.addRow("Curve fit", self.f_fit)
+        f.addRow("Smoothing", self.f_smoothing)
+        f.addRow("Corner angle", self.f_corner)
         f.addRow("Ink threshold", self.f_thresh)
         f.addRow("Close gaps", self.f_gaps)
         row = QHBoxLayout()
@@ -635,7 +831,8 @@ class MainWindow(QMainWindow):
         if v is None:
             return
         widgets = (self.f_name, self.f_kind, self.f_plane, self.f_use, self.f_flip_h, self.f_flip_v,
-                   self.f_holes, self.f_smooth, self.f_thresh, self.f_gaps)
+                   self.f_holes, self.f_thresh, self.f_gaps, self.f_mode, self.f_station, self.f_follow,
+                   self.f_fit, self.f_smoothing, self.f_corner)
         for wd in widgets:
             wd.blockSignals(True)
         self.f_name.setText(v.name)
@@ -645,7 +842,12 @@ class MainWindow(QMainWindow):
         self.f_flip_h.setChecked(v.flip_h)
         self.f_flip_v.setChecked(v.flip_v)
         self.f_holes.setChecked(v.holes)
-        self.f_smooth.setChecked(v.smooth)
+        self.f_mode.setCurrentText(v.section_mode)
+        self.f_station.setValue(v.station)
+        self.f_follow.setChecked(v.follow_path)
+        self.f_fit.setCurrentText(v.fit if v.smooth else "lines")
+        self.f_smoothing.setValue(v.smoothing)
+        self.f_corner.setValue(int(v.corner_angle))
         self.f_thresh.setValue(v.threshold)
         self.f_gaps.setValue(v.close_gaps)
         for wd in widgets:
@@ -659,7 +861,13 @@ class MainWindow(QMainWindow):
         v = self.current
         if not v:
             return
-        self.f_plane.setEnabled(v.kind == "section")
+        sec = v.kind == "section"
+        self.f_plane.setEnabled(sec)
+        self.f_mode.setEnabled(sec)
+        loft = sec and v.section_mode == "loft"
+        self.f_station.setEnabled(loft)
+        self.f_station.setSuffix("°" if v.axis else " mm")
+        self.f_follow.setEnabled(loft and bool(v.axis))
         self.f_help.setText(KIND_HELP.get(v.kind, ""))
 
     def on_props(self, *_):
@@ -673,7 +881,13 @@ class MainWindow(QMainWindow):
         v.flip_h = self.f_flip_h.isChecked()
         v.flip_v = self.f_flip_v.isChecked()
         v.holes = self.f_holes.isChecked()
-        v.smooth = self.f_smooth.isChecked()
+        v.smooth = True
+        v.fit = self.f_fit.currentText()
+        v.smoothing = self.f_smoothing.value()
+        v.corner_angle = float(self.f_corner.value())
+        v.section_mode = self.f_mode.currentText()
+        v.station = self.f_station.value()
+        v.follow_path = self.f_follow.isChecked()
         v.threshold = self.f_thresh.value()
         v.close_gaps = self.f_gaps.value()
         it = self.list.currentItem()
@@ -697,17 +911,57 @@ class MainWindow(QMainWindow):
         v = self.current
         if not v or not self.show_outline.isChecked() or v.kind not in ("front", "side", "top", "section"):
             self.canvas.set_outline(None)
+            self.canvas.set_fit(None)
             return
         try:
-            mask = filled_mask(v)
-            n = len(outlines(mask))
+            from .geometry import view_mask
+            import cv2 as _cv2
+            gray = _cv2.imread(v.image_path, _cv2.IMREAD_GRAYSCALE)
+            mask, _ = view_mask(v, gray)
+            ols = outlines(mask, self.project.settings.min_area_frac)
+            n = len(ols)
             self.canvas.set_outline(mask)
+            fitted = []
+            if self.show_fit.isChecked():
+                scale = self._approx_mm_per_px(v)
+                mode = v.fit if v.smooth else "lines"
+                for o in ols:
+                    for poly in [o.outer] + o.holes:
+                        fitted.append(fit_outline(poly, mode, v.smoothing, v.corner_angle, scale=scale))
+            self.canvas.set_fit(fitted)
             self.statusBar().showMessage(
                 f"{v.name or v.kind}: {n} closed shape(s) found." if n else
                 f"{v.name or v.kind}: no closed outline found. Try Crop, Close gaps or Ink threshold.", 6000)
         except Exception as ex:
             self.canvas.set_outline(None)
             self.statusBar().showMessage(f"Outline failed: {ex}")
+
+    def _approx_mm_per_px(self, v: View) -> float:
+        hints = [d.value / d.pixel_length() for d in v.dimensions if d.pixel_length() > 0]
+        if not hints:
+            hints = [d.value / d.pixel_length() for w in self.project.views for d in w.dimensions
+                     if d.pixel_length() > 0]
+        return float(np.median(hints)) if hints else 0.05
+
+    def check_drawings(self):
+        from .advisor import check
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            issues = check(self.project)
+        finally:
+            QApplication.restoreOverrideCursor()
+        self.preview.show_issues(issues)
+        self.tabs.setCurrentWidget(self.preview)
+        n_err = sum(i.level == "error" for i in issues)
+        n_warn = sum(i.level == "warning" for i in issues)
+        self.statusBar().showMessage(f"Drawing check: {n_err} problem(s), {n_warn} warning(s).")
+
+    def model_settings(self):
+        dlg = SettingsDialog(self, self.project.settings)
+        if dlg.exec() == QDialog.Accepted:
+            dlg.apply(self.project.settings)
+            self._mark_dirty()
+            self.outline_timer.start()
 
     # ---- canvas tool results
     def on_dimension_added(self, d: Dimension):
@@ -795,15 +1049,18 @@ class MainWindow(QMainWindow):
         self._worker.done.connect(self._on_built)
         self._thread.start()
 
-    def _on_built(self, shape, err):
+    def _on_built(self, shape, issues):
         QApplication.restoreOverrideCursor()
         self._thread.quit()
         self._thread.wait()
         self._thread = None
         self.build_action.setEnabled(True)
-        if err:
-            self.statusBar().showMessage("Build failed.")
-            QMessageBox.warning(self, "Couldn't build the model", err)
+        self.preview.show_issues(issues)
+        if shape is None:
+            self.statusBar().showMessage("Build stopped: see the problems listed under the 3D view.")
+            self.tabs.setCurrentWidget(self.preview)
+            errs = "\n\n".join(i.message for i in issues if i.level == "error")
+            QMessageBox.warning(self, "Couldn't build the model", errs or "Unknown error")
             return
         from .geometry import bbox, mesh, volume
         self.shape = shape
@@ -825,7 +1082,7 @@ class MainWindow(QMainWindow):
             return
         from .geometry import export
         try:
-            export(self.shape, p)
+            export(self.shape, p, tolerance=self.project.settings.stl_tolerance)
             self.statusBar().showMessage(f"Exported {p}", 6000)
         except Exception as ex:
             QMessageBox.critical(self, "Export failed", str(ex))

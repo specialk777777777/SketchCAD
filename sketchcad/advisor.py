@@ -1,0 +1,177 @@
+"""Check a drawing set before building and say what's missing or doubtful.
+
+Each finding is an Issue with a level:
+  error    the model can't be built until this is fixed
+  warning  it will build, but a size or shape is being guessed or two views disagree
+  info     worth knowing; nothing is wrong
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from .model import Project
+from .silhouette import filled_mask, ink_mask, load_gray
+
+AXIS_NAME = {"X": "width (X)", "Y": "depth (Y)", "Z": "height (Z)"}
+
+
+@dataclass
+class Issue:
+    level: str
+    view: str | None
+    message: str
+
+    def __str__(self):
+        where = f"{self.view}: " if self.view else ""
+        return f"[{self.level}] {where}{self.message}"
+
+
+def check(project: Project) -> list[Issue]:
+    from .geometry import GEOMETRY_KINDS, BuildError, _dim_intervals, prepare, view_mask
+    from .scaling import solve_axis
+
+    issues: list[Issue] = []
+    views = [v for v in project.views if v.use_in_model and v.kind in GEOMETRY_KINDS]
+    for v in project.views:
+        if v.kind == "detail":
+            issues.append(Issue("info", v.name or v.kind, "Detail views are kept for reference but "
+                                "don't shape the model yet. Put key sizes from it on a main view."))
+    if not views:
+        issues.append(Issue("error", None, "No view is used for the model. Set a view's kind to "
+                            "front, side, top or section."))
+        return issues
+    if not any(v.dimensions for v in views):
+        issues.append(Issue("error", None, "There are no dimensions, so the model has no real size. "
+                            "Add at least one with the Dimension tool."))
+
+    # Which model axes are shown and dimensioned.
+    shown: dict[str, int] = {"X": 0, "Y": 0, "Z": 0}
+    dimensioned: dict[str, int] = {"X": 0, "Y": 0, "Z": 0}
+    extrude_normals = set()
+    has_3d = False
+    for v in views:
+        r, u, n = v.frame()
+        mode = v.effective_section_mode()
+        if mode in ("revolve", "loft") and v.axis:
+            has_3d = True
+        if mode == "extrude":
+            extrude_normals.add(n)
+        shown[r] += 1
+        shown[u] += 1
+        for d in v.dimensions:
+            if d.orient == "h":
+                dimensioned[r] += 1
+            elif d.orient == "v":
+                dimensioned[u] += 1
+        if v.kind == "section" and mode == "revolve" and not v.axis:
+            issues.append(Issue("warning", v.name or v.kind, "Set to revolve but no axis is drawn, "
+                                "so it is extruded instead. Draw the centre line with the Revolve axis tool."))
+        if v.kind == "section" and v.section_mode == "loft" and not v.axis:
+            pass  # linear loft, checked below
+    if not has_3d and len(extrude_normals) < 2:
+        issues.append(Issue("error", None, "Only one viewing direction is used, so the part has no "
+                            "depth. Add a second view (front + side, or front + top), or a section "
+                            "with a revolve axis."))
+    for ax in "XYZ":
+        if shown[ax] and not dimensioned[ax]:
+            issues.append(Issue("warning", None, f"No dimension sets the {AXIS_NAME[ax]}. Its size comes "
+                                "from your drawn proportions. Add one if that size matters."))
+        if shown[ax] == 0 and not has_3d:
+            issues.append(Issue("warning", None, f"No view shows the {AXIS_NAME[ax]}."))
+
+    # Loft groups.
+    lin_groups: dict[str, list] = {}
+    axis_lofts = []
+    for v in views:
+        if v.kind == "section" and v.section_mode == "loft":
+            if v.axis:
+                axis_lofts.append(v)
+            else:
+                lin_groups.setdefault(v.frame()[2], []).append(v)
+    for n, grp in lin_groups.items():
+        st = [v.station for v in grp]
+        if len(grp) == 1:
+            issues.append(Issue("warning", grp[0].name or "section", "A straight loft needs at least two "
+                                "sections in the same plane at different stations (mm)."))
+        elif len(set(st)) < len(st):
+            issues.append(Issue("error", None, f"Loft sections along {n} share a station. Give each a "
+                                "different offset in mm."))
+    if len(axis_lofts) == 2:
+        issues.append(Issue("info", None, "Two around-axis stations blend symmetrically. Add sections at "
+                            "the sides (90° and 270°) for more control over the shank."))
+    angles = sorted(v.station % 360 for v in axis_lofts)
+    if len(angles) >= 2:
+        gaps = np.diff(angles + [angles[0] + 360])
+        if gaps.max() > 180:
+            issues.append(Issue("warning", None, f"Around-axis stations leave a {gaps.max():.0f}° gap. "
+                                "The shape there is guessed; add a section in the gap."))
+
+    # Per-view image checks: outline found, stray ink, conflicting dimensions.
+    for v in views:
+        name = v.name or v.kind
+        try:
+            gray = load_gray(v.image_path)
+        except FileNotFoundError as ex:
+            issues.append(Issue("error", name, str(ex)))
+            continue
+        mask, _ = view_mask(v, gray)
+        if not mask.any():
+            issues.append(Issue("error", name, "No closed outline found. Crop to the drawing, raise "
+                                "'Close gaps' if lines have breaks, or lower the ink threshold."))
+            continue
+        ink = ink_mask(gray, v.threshold)
+        if v.crop:
+            x, y, w, h = [int(round(c)) for c in v.crop]
+            keep = np.zeros_like(ink)
+            keep[max(0, y):y + h, max(0, x):x + w] = 255
+            ink &= keep
+        full = filled_mask(v, gray)   # both sides of a revolve axis
+        edge = cv2.morphologyEx(full, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
+        near = cv2.dilate(edge, np.ones((15, 15), np.uint8))
+        inside = cv2.dilate(full, np.ones((5, 5), np.uint8))
+        stray = (ink > 0) & (near == 0) & (inside == 0)
+        frac = stray.sum() / max(1, (ink > 0).sum())
+        if frac > 0.25:
+            issues.append(Issue("warning", name, f"{frac:.0%} of the ink lies outside the outline and is "
+                                "ignored (notes, hatching, or an outline that doesn't close). Crop it out "
+                                "or raise 'Close gaps' if part of the shape is missing."))
+        hs, vs, _ = _dim_intervals(v, gray.shape)
+        for label, iv in (("horizontal", hs), ("vertical", vs)):
+            if len(iv) < 2:
+                continue
+            m = solve_axis(iv)
+            worst = max(abs((m(max(a, b)) - m(min(a, b))) - val) / val for a, b, val in iv)
+            if worst > 0.01:
+                issues.append(Issue("warning", name, f"The {label} dimensions contradict each other "
+                                    f"(off by up to {worst:.0%}). Check for a typo or a dimension that "
+                                    "spans the wrong points."))
+
+    # Cross-view agreement on shared axes (only where both views are dimensioned on that axis).
+    if not any(i.level == "error" for i in issues):
+        try:
+            preps = prepare(project)
+        except BuildError as ex:
+            issues.append(Issue("error", None, str(ex)))
+            return issues
+        ext: dict[str, list] = {}
+        for pv in preps:
+            if pv.mode != "extrude":
+                continue
+            hs, vs, _ = _dim_intervals(pv.view, pv.shape_px)
+            pts = np.concatenate([o for o, _ in pv.outlines_mm])
+            for col, iv in ((0, hs), (1, vs)):
+                if iv:
+                    ax = pv.frame[col]
+                    ext.setdefault(ax, []).append((pv.label, float(np.ptp(pts[:, col]))))
+        for ax, lst in ext.items():
+            if len(lst) < 2:
+                continue
+            lo, hi = min(lst, key=lambda t: t[1]), max(lst, key=lambda t: t[1])
+            if hi[1] > lo[1] * 1.04:
+                issues.append(Issue("warning", None, f"{hi[0]} and {lo[0]} disagree on the "
+                                    f"{AXIS_NAME[ax]}: {hi[1]:.2f} vs {lo[1]:.2f} mm. The model takes the "
+                                    "smaller. Check the dimensions on both."))
+    return issues
