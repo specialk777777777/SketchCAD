@@ -21,13 +21,14 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QGraphicsPixmapItem,
                                QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem,
                                QGraphicsView, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-                               QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
+                               QLineEdit, QListWidget, QMainWindow, QMessageBox,
                                QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
-                               QScrollArea,
+                               QScrollArea, QStackedWidget, QTreeWidget, QTreeWidgetItem, QMenu,
+                               QInputDialog,
                                QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
-from .model import (BLEND_MODES, FIT_MODES, SECTION_MODES, SECTION_PLANES, VIEW_KINDS, Dimension,
-                    Project, Settings, View)
+from .model import (BLEND_MODES, FIT_MODES, SECTION_MODES, SECTION_PLANES, STEP_OPS, VIEW_KINDS,
+                    Dimension, Project, Settings, Step, View)
 from .curves import fit_outline
 from .silhouette import outlines
 
@@ -35,6 +36,10 @@ DIM_COLOR = QColor(220, 40, 40)
 AXIS_COLOR = QColor(30, 120, 220)
 CROP_COLOR = QColor(20, 160, 90)
 OUTLINE_COLOR = QColor(255, 140, 0)
+LINK_COLOR = QColor(150, 40, 200)
+ORIGIN_COLOR = QColor(0, 150, 150)
+DIM_NAMES = {"h": "horizontal", "v": "vertical", "a": "aligned", "d": "diameter Ø",
+             "r": "radius R", "ang": "angle"}
 
 KIND_HELP = {
     "front": "Front view: image right = X (width), image up = Z (height).",
@@ -139,11 +144,15 @@ class DimensionDialog(QDialog):
         self.value = QDoubleSpinBox()
         self.value.setRange(0.001, 100000)
         self.value.setDecimals(3)
-        self.value.setSuffix(" mm")
-        self.value.setValue(dim.value or 1.0)
+        self.value.setSuffix("°" if dim.orient == "ang" else " mm")
+        self.value.setValue(dim.value or (90.0 if dim.orient == "ang" else 1.0))
         self.orient = QComboBox()
-        self.orient.addItems(["h  (horizontal distance)", "v  (vertical distance)", "a  (aligned, along the line)"])
-        self.orient.setCurrentIndex("hva".index(dim.orient))
+        self.kinds = ["ang"] if dim.orient == "ang" else ["h", "v", "a", "d", "r"]
+        help_ = {"h": "horizontal distance", "v": "vertical distance", "a": "straight distance along the line",
+                 "d": "diameter (across a circle: sets width and height)", "r": "radius (centre to edge)",
+                 "ang": "angle between the two arms"}
+        self.orient.addItems([f"{DIM_NAMES[k]}: {help_[k]}" for k in self.kinds])
+        self.orient.setCurrentIndex(self.kinds.index(dim.orient) if dim.orient in self.kinds else 0)
         self.label = QLineEdit(dim.label)
         self.label.setPlaceholderText("optional, e.g. ID, band width")
         ring = QHBoxLayout()
@@ -177,16 +186,14 @@ class DimensionDialog(QDialog):
 
     def apply(self, dim: Dimension):
         dim.value = self.value.value()
-        dim.orient = "hva"[self.orient.currentIndex()]
+        dim.orient = self.kinds[self.orient.currentIndex()]
         dim.label = self.label.text().strip()
 
 
 # ----------------------------------------------------------------------------- canvas
 class Canvas(QGraphicsView):
     """Shows one view's image with its overlays and handles the drawing tools."""
-    dimension_added = Signal(object)
-    crop_set = Signal(object)
-    axis_set = Signal(object)
+    drawn = Signal(str, object)   # tool name, data (points in image pixels)
 
     def __init__(self):
         super().__init__()
@@ -203,11 +210,14 @@ class Canvas(QGraphicsView):
         self._drag_start: QPointF | None = None
         self._rubber = None
         self.selected_dim = -1
+        self.project: Project | None = None
+        self._angle_pending = None
         self.set_tool("pan")
 
     # tools
     def set_tool(self, tool: str):
         self.tool = tool
+        self._angle_pending = None
         self.setDragMode(QGraphicsView.ScrollHandDrag if tool == "pan" else QGraphicsView.NoDrag)
         self.viewport().setCursor(Qt.OpenHandCursor if tool == "pan" else Qt.CrossCursor)
 
@@ -298,6 +308,42 @@ class Canvas(QGraphicsView):
             ln.setZValue(3)
             t = self._label("revolve axis", AXIS_COLOR, QPointF((x1 + x2) / 2, (y1 + y2) / 2), "above")
             self.overlay_items += [ln, t]
+        if v.origin:
+            x, y = v.origin
+            r = lw * 8
+            pen = QPen(ORIGIN_COLOR, lw)
+            for it in (sc.addLine(x - r, y, x + r, y, pen), sc.addLine(x, y - r, x, y + r, pen),
+                       sc.addEllipse(x - r / 2, y - r / 2, r, r, pen)):
+                it.setZValue(3)
+                self.overlay_items.append(it)
+            self.overlay_items.append(self._label("origin", ORIGIN_COLOR, QPointF(x + r, y), "right"))
+        if v.boundary:
+            cx, cy, r = v.boundary
+            it = sc.addEllipse(cx - r, cy - r, 2 * r, 2 * r, QPen(LINK_COLOR, lw, Qt.DashLine))
+            it.setZValue(3)
+            self.overlay_items += [it, self._label("detail boundary", LINK_COLOR, QPointF(cx, cy - r), "above")]
+        if self.project:
+            for c in self.project.children(v):
+                if not c.marker:
+                    continue
+                name = c.name or c.kind
+                if c.kind == "detail" and len(c.marker) == 3:
+                    cx, cy, r = c.marker
+                    it = sc.addEllipse(cx - r, cy - r, 2 * r, 2 * r, QPen(LINK_COLOR, lw))
+                    it.setZValue(3)
+                    self.overlay_items += [it, self._label(f"detail: {name}", LINK_COLOR, QPointF(cx, cy - r), "above")]
+                elif len(c.marker) == 4:
+                    x1, y1, x2, y2 = c.marker
+                    pen = QPen(LINK_COLOR, lw * 1.5, Qt.DashDotLine)
+                    it = sc.addLine(x1, y1, x2, y2, pen)
+                    it.setZValue(3)
+                    # viewing-direction arrows at the far end
+                    vx, vy = x2 - x1, y2 - y1
+                    L = max(1e-6, (vx * vx + vy * vy) ** 0.5)
+                    nx, ny = -vy / L * lw * 8, vx / L * lw * 8
+                    ar = sc.addLine(x2, y2, x2 + nx, y2 + ny, QPen(LINK_COLOR, lw * 1.5))
+                    ar.setZValue(3)
+                    self.overlay_items += [it, ar, self._label(f"section: {name}", LINK_COLOR, QPointF(x2, y2), "right")]
         for i, d in enumerate(v.dimensions):
             col = QColor(255, 200, 0) if i == self.selected_dim else DIM_COLOR
             self.overlay_items += self._draw_dim(d, col, lw)
@@ -329,6 +375,27 @@ class Canvas(QGraphicsView):
         sc = self.scene()
         pen = QPen(col, lw)
         items = []
+        if d.orient == "ang":
+            vx, vy = d.x1, d.y1
+            for (x, y) in ((d.x2, d.y2), (d.x3, d.y3)):
+                items.append(sc.addLine(vx, vy, x, y, pen))
+            a1 = np.degrees(np.arctan2(-(d.y2 - vy), d.x2 - vx))
+            a2 = np.degrees(np.arctan2(-(d.y3 - vy), d.x3 - vx))
+            span = (a2 - a1 + 540) % 360 - 180
+            r = 0.35 * min(np.hypot(d.x2 - vx, d.y2 - vy), np.hypot(d.x3 - vx, d.y3 - vy))
+            path = QPainterPath()
+            path.arcMoveTo(QRectF(vx - r, vy - r, 2 * r, 2 * r), a1)
+            path.arcTo(QRectF(vx - r, vy - r, 2 * r, 2 * r), a1, span)
+            items.append(sc.addPath(path, pen))
+            mid = np.radians(a1 + span / 2)
+            items.append(self._label(d.text(), col, QPointF(vx + r * 1.3 * np.cos(mid), vy - r * 1.3 * np.sin(mid)), "right"))
+            for it in items:
+                it.setZValue(4)
+            return items
+        if d.orient == "r":
+            t = lw * 4
+            items.append(sc.addLine(d.x1 - t, d.y1, d.x1 + t, d.y1, pen))
+            items.append(sc.addLine(d.x1, d.y1 - t, d.x1, d.y1 + t, pen))
         p1, p2 = QPointF(d.x1, d.y1), QPointF(d.x2, d.y2)
         # Where the measured line is drawn: projected for h/v dimensions.
         if d.orient == "h":
@@ -351,7 +418,7 @@ class Canvas(QGraphicsView):
         t = lw * 5
         for q in (a, b):
             items.append(sc.addLine(q.x() - nx * t, q.y() - ny * t, q.x() + nx * t, q.y() + ny * t, pen))
-        txt = f"{d.value:g}" + (f"  {d.label}" if d.label else "")
+        txt = d.text()
         mid = (a + b) / 2
         horizontal = abs(vx) >= abs(vy)
         anchor = QPointF(mid.x(), mid.y() - t) if horizontal else QPointF(mid.x() + t, mid.y())
@@ -365,27 +432,57 @@ class Canvas(QGraphicsView):
         f = 1.25 if e.angleDelta().y() > 0 else 0.8
         self.scale(f, f)
 
+    LINE_TOOLS = ("dimension", "diameter", "radius", "angle", "axis", "section_line")
+    CIRCLE_TOOLS = ("detail_circle", "detail_boundary")
+    TOOL_COLORS = {"dimension": DIM_COLOR, "diameter": DIM_COLOR, "radius": DIM_COLOR, "angle": DIM_COLOR,
+                   "axis": AXIS_COLOR, "crop": CROP_COLOR, "section_line": LINK_COLOR,
+                   "detail_circle": LINK_COLOR, "detail_boundary": LINK_COLOR, "origin": ORIGIN_COLOR}
+
+    def _pt(self, e):
+        return self.mapToScene(e.position().toPoint())
+
     def mousePressEvent(self, e):
         if self.tool != "pan" and e.button() == Qt.LeftButton and self.view and self.image_item:
-            self._drag_start = self.mapToScene(e.position().toPoint())
+            if self._angle_pending is not None:
+                vtx, arm1 = self._angle_pending
+                p = self._pt(e)
+                self._angle_pending = None
+                self._clear_rubber()
+                self.drawn.emit("angle", [vtx.x(), vtx.y(), arm1.x(), arm1.y(), p.x(), p.y()])
+                return
+            self._drag_start = self._pt(e)
             return
         if e.button() == Qt.MiddleButton:
             self.setDragMode(QGraphicsView.ScrollHandDrag)
         super().mousePressEvent(e)
 
+    def _clear_rubber(self):
+        if self._rubber is not None:
+            self.scene().removeItem(self._rubber)
+            self._rubber = None
+
     def mouseMoveEvent(self, e):
+        p = self._pt(e)
+        if self._angle_pending is not None:
+            vtx, _ = self._angle_pending
+            self._clear_rubber()
+            pen = QPen(DIM_COLOR, 2)
+            pen.setCosmetic(True)
+            self._rubber = self.scene().addLine(vtx.x(), vtx.y(), p.x(), p.y(), pen)
+            self._rubber.setZValue(10)
+            return
         if self._drag_start is not None:
-            p = self.mapToScene(e.position().toPoint())
-            if e.modifiers() & Qt.ShiftModifier and self.tool in ("dimension", "axis"):
-                p = self._snap(self._drag_start, p)
-            if self._rubber is not None:
-                self.scene().removeItem(self._rubber)
             s = self._drag_start
-            col = {"dimension": DIM_COLOR, "axis": AXIS_COLOR, "crop": CROP_COLOR}[self.tool]
-            pen = QPen(col, 2)
+            if e.modifiers() & Qt.ShiftModifier and self.tool in self.LINE_TOOLS:
+                p = self._snap(s, p)
+            self._clear_rubber()
+            pen = QPen(self.TOOL_COLORS.get(self.tool, DIM_COLOR), 2)
             pen.setCosmetic(True)
             if self.tool == "crop":
                 self._rubber = self.scene().addRect(QRectF(s, p).normalized(), pen)
+            elif self.tool in self.CIRCLE_TOOLS:
+                r = ((p.x() - s.x()) ** 2 + (p.y() - s.y()) ** 2) ** 0.5
+                self._rubber = self.scene().addEllipse(s.x() - r, s.y() - r, 2 * r, 2 * r, pen)
             else:
                 self._rubber = self.scene().addLine(s.x(), s.y(), p.x(), p.y(), pen)
             self._rubber.setZValue(10)
@@ -401,24 +498,35 @@ class Canvas(QGraphicsView):
     def mouseReleaseEvent(self, e):
         if self._drag_start is not None and e.button() == Qt.LeftButton:
             s = self._drag_start
-            p = self.mapToScene(e.position().toPoint())
-            if e.modifiers() & Qt.ShiftModifier and self.tool in ("dimension", "axis"):
+            p = self._pt(e)
+            if e.modifiers() & Qt.ShiftModifier and self.tool in self.LINE_TOOLS:
                 p = self._snap(s, p)
             self._drag_start = None
-            if self._rubber is not None:
-                self.scene().removeItem(self._rubber)
-                self._rubber = None
+            self._clear_rubber()
+            if self.tool == "origin":
+                self.drawn.emit("origin", [p.x(), p.y()])
+                return
             if (p - s).manhattanLength() < 4:
                 return
             if self.tool == "dimension":
                 dx, dy = abs(p.x() - s.x()), abs(p.y() - s.y())
                 orient = "h" if dy < 0.18 * dx else "v" if dx < 0.18 * dy else "a"
-                self.dimension_added.emit(Dimension(s.x(), s.y(), p.x(), p.y(), 0.0, orient))
+                self.drawn.emit("dimension", Dimension(s.x(), s.y(), p.x(), p.y(), 0.0, orient))
+            elif self.tool == "diameter":
+                self.drawn.emit("dimension", Dimension(s.x(), s.y(), p.x(), p.y(), 0.0, "d"))
+            elif self.tool == "radius":
+                self.drawn.emit("dimension", Dimension(s.x(), s.y(), p.x(), p.y(), 0.0, "r"))
+            elif self.tool == "angle":
+                self._angle_pending = (s, p)
+                self.window().statusBar().showMessage("Angle: now click a point on the second arm.")
             elif self.tool == "crop":
                 r = QRectF(s, p).normalized()
-                self.crop_set.emit([r.x(), r.y(), r.width(), r.height()])
-            elif self.tool == "axis":
-                self.axis_set.emit([s.x(), s.y(), p.x(), p.y()])
+                self.drawn.emit("crop", [r.x(), r.y(), r.width(), r.height()])
+            elif self.tool in self.CIRCLE_TOOLS:
+                r = ((p.x() - s.x()) ** 2 + (p.y() - s.y()) ** 2) ** 0.5
+                self.drawn.emit(self.tool, [s.x(), s.y(), r])
+            else:  # axis, section_line
+                self.drawn.emit(self.tool, [s.x(), s.y(), p.x(), p.y()])
             return
         super().mouseReleaseEvent(e)
         if e.button() == Qt.MiddleButton:
@@ -485,11 +593,13 @@ class Preview3D(QWidget):
 
 # ----------------------------------------------------------------------------- background build
 class BuildWorker(QObject):
-    done = Signal(object, object)  # shape (or None), list of advisor Issues
+    done = Signal(object, object, object)  # shape (or None), list of advisor Issues, step results
+    progress = Signal(str)
 
-    def __init__(self, project: Project):
+    def __init__(self, project: Project, upto: str | None = None):
         super().__init__()
         self.project = project
+        self.upto = upto
 
     def run(self):
         from .advisor import Issue, check
@@ -499,15 +609,15 @@ class BuildWorker(QObject):
         except Exception:
             issues = [Issue("warning", None, "The drawing check itself failed:\n" + traceback.format_exc())]
         if any(i.level == "error" for i in issues):
-            self.done.emit(None, issues)
+            self.done.emit(None, issues, [])
             return
         try:
-            res = build_report(self.project)
+            res = build_report(self.project, upto=self.upto, progress=self.progress.emit)
             issues += [Issue("warning", None, w) for w in res.warnings]
-            self.done.emit(res.shape, issues)
+            self.done.emit(res.shape, issues, res.steps)
         except Exception as ex:
             msg = str(ex) if isinstance(ex, BuildError) else traceback.format_exc()
-            self.done.emit(None, issues + [Issue("error", None, msg)])
+            self.done.emit(None, issues + [Issue("error", None, msg)], [])
 
 
 # ----------------------------------------------------------------------------- main window
@@ -520,15 +630,38 @@ class MainWindow(QMainWindow):
         self._thread = None
         self.resize(1400, 860)
 
-        self.list = QListWidget()
-        self.list.setIconSize(QPixmap(72, 72).size())
-        self.list.currentRowChanged.connect(self.select_view)
-        self.list.setMaximumWidth(230)
+        self._cur_view: str | None = None
+        self._cur_step: str | None = None
+        self._step_status: dict[str, str] = {}
+        left = QWidget()
+        ll = QVBoxLayout(left)
+        ll.setContentsMargins(0, 0, 0, 0)
+        self.tree = QTreeWidget()
+        self.tree.setHeaderHidden(True)
+        self.tree.setIconSize(QPixmap(48, 48).size())
+        self.tree.currentItemChanged.connect(self._on_tree_select)
+        self.tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self._tree_menu)
+        ll.addWidget(self.tree, 1)
+        r1 = QHBoxLayout()
+        for text, slot, tip in (("+ Step", self.add_step, "Start a new step: the next sketches add to, cut from "
+                                 "or intersect the model built so far"),
+                                ("+ Images", self.add_images, "Add drawings to the selected step"),
+                                ("▲", lambda: self.move_step(-1), "Move the step earlier"),
+                                ("▼", lambda: self.move_step(1), "Move the step later")):
+            b = QPushButton(text)
+            b.setToolTip(tip)
+            b.clicked.connect(slot)
+            r1.addWidget(b)
+        ll.addLayout(r1)
+        b = QPushButton("Build to here")
+        b.setToolTip("Build only up to the selected step (steps after it are left out)")
+        b.clicked.connect(self.build_to_here)
+        ll.addWidget(b)
+        left.setMaximumWidth(300)
 
         self.canvas = Canvas()
-        self.canvas.dimension_added.connect(self.on_dimension_added)
-        self.canvas.crop_set.connect(self.on_crop)
-        self.canvas.axis_set.connect(self.on_axis)
+        self.canvas.drawn.connect(self.on_drawn)
         self.preview = Preview3D()
         self.tabs = QTabWidget()
         self.tabs.addTab(self.canvas, "Drawing")
@@ -540,17 +673,19 @@ class MainWindow(QMainWindow):
         side_scroll.setWidgetResizable(True)
         side_scroll.setMinimumWidth(340)
         split = QSplitter()
-        split.addWidget(self.list)
+        split.addWidget(left)
         split.addWidget(self.tabs)
         split.addWidget(side_scroll)
         split.setStretchFactor(1, 1)
-        split.setSizes([200, 900, 330])
+        split.setSizes([250, 850, 340])
         self.setCentralWidget(split)
         self._build_toolbar()
 
         self.outline_timer = QTimer(self, singleShot=True, interval=250)
         self.outline_timer.timeout.connect(self.refresh_outline)
         self.statusBar().showMessage("Add your drawings to start: File ▸ Add images.")
+        self.canvas.project = self.project
+        self._refresh_tree()
         if project_path:
             self.open_project(project_path)
         self._update_title()
@@ -580,23 +715,44 @@ class MainWindow(QMainWindow):
         mm.addAction(act("Check drawings", self.check_drawings, "Ctrl+K"))
         mm.addAction(act("Build 3D model", self.build_model))
         mm.addAction(act("Model settings…", self.model_settings, "Ctrl+,"))
+        mm.addAction(act("Clear build cache", self.clear_cache))
+        sm = self.menuBar().addMenu("&Steps")
+        sm.addAction(act("New step", self.add_step))
+        sm.addAction(act("Add images to a new step…", self.add_images_new_step, "Ctrl+Shift+I"))
+        sm.addAction(act("Build to selected step", self.build_to_here))
+        sm.addAction(act("Delete step", self.delete_step))
 
         tb.addAction(act("Add images", self.add_images))
         tb.addAction(act("Save", self.save))
         tb.addSeparator()
         grp = QActionGroup(self)
         self.tool_actions = {}
+        tb2 = QToolBar("Tools")
+        tb2.setMovable(False)
+        self.addToolBarBreak()
+        self.addToolBar(tb2)
         for key, text, sc, tip in (
                 ("pan", "Pan / zoom", "1", "Drag to pan, wheel to zoom"),
                 ("dimension", "Dimension", "2", "Drag between two points, then type the size. Shift = snap straight."),
-                ("crop", "Crop", "3", "Drag a box around the part of the image that is the drawing"),
-                ("axis", "Revolve axis", "4", "Sections only: drag the centre line to spin the profile around")):
+                ("diameter", "Ø", "3", "Diameter: drag across a circle edge to edge. Sets its width and height at once."),
+                ("radius", "R", "4", "Radius: drag from the centre to the edge"),
+                ("angle", "Angle", "5", "Angle: drag from the corner along the first arm, then click on the second arm"),
+                ("crop", "Crop", "6", "Drag a box around the part of the image that is the drawing"),
+                ("origin", "Origin", "7", "Click the point in this drawing that is the model's centre "
+                 "(e.g. the ring's centre), so later steps line up"),
+                ("axis", "Revolve axis", "8", "Sections only: drag the centre line to spin the profile around"),
+                ("section_line", "Section line", "9", "On a main view: drag the cutting line, then pick the "
+                 "section drawing it belongs to. For around-the-ring sections drag from the centre outward."),
+                ("detail_circle", "Detail circle", "0", "On a main view: drag from the centre outward around the "
+                 "area a detail drawing enlarges, then pick the detail"),
+                ("detail_boundary", "Detail boundary", "Shift+0", "On a detail drawing: drag the circle around "
+                 "the same area, so it lines up with its main view")):
             a = QAction(text, self, checkable=True)
             a.setShortcut(QKeySequence(sc))
             a.setToolTip(f"{tip}  [{sc}]")
             a.triggered.connect(lambda _=False, k=key: self.canvas.set_tool(k))
             grp.addAction(a)
-            tb.addAction(a)
+            tb2.addAction(a)
             self.tool_actions[key] = a
         self.tool_actions["pan"].setChecked(True)
         tb.addSeparator()
@@ -618,10 +774,66 @@ class MainWindow(QMainWindow):
         tb.addAction(act("Open in viewer", self.open_in_viewer, tip="Open the model in your default STL viewer"))
 
     def _build_side_panel(self) -> QWidget:
+        stack = QStackedWidget()
+        self.side_stack = stack
+        stack.addWidget(self._build_view_panel())
+        stack.addWidget(self._build_step_panel())
+        return stack
+
+    def _build_step_panel(self) -> QWidget:
+        w = QWidget()
+        lay = QVBoxLayout(w)
+        box = QGroupBox("Step")
+        f = QFormLayout(box)
+        self.s_name = QLineEdit()
+        self.s_name.editingFinished.connect(self.on_step_props)
+        self.s_op = QComboBox()
+        self.s_op.addItems(STEP_OPS)
+        self.s_op.setToolTip("add: material joined to the model\ncut: material removed (holes, seats, grooves)\n"
+                             "intersect: keep only what both have in common")
+        self.s_op.currentIndexChanged.connect(self.on_step_props)
+        self.s_enabled = QCheckBox("Include this step")
+        self.s_enabled.toggled.connect(self.on_step_props)
+        self.s_off = []
+        for ax in "XYZ":
+            sp = QDoubleSpinBox()
+            sp.setRange(-1000, 1000)
+            sp.setDecimals(3)
+            sp.setSuffix(" mm")
+            sp.valueChanged.connect(self.on_step_props)
+            self.s_off.append(sp)
+        f.addRow("Name", self.s_name)
+        f.addRow("Does", self.s_op)
+        f.addRow(self.s_enabled)
+        for ax, sp in zip("XYZ", self.s_off):
+            f.addRow(f"Move {ax}", sp)
+        hint = QLabel("Each step's drawings make one body, which is added to, cut from or intersected with "
+                      "the steps above it. Mark the model's centre with the Origin tool on each drawing so "
+                      "steps line up; use Move only for a final nudge. Changing a step rebuilds only that "
+                      "step: the others are reused.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray")
+        f.addRow(hint)
+        lay.addWidget(box)
+        b = QPushButton("Delete step (its drawings move to the first step)")
+        b.clicked.connect(self.delete_step)
+        lay.addWidget(b)
+        lay.addStretch(1)
+        return w
+
+    def _build_view_panel(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
         box = QGroupBox("View")
         f = QFormLayout(box)
+        self.f_step = QComboBox()
+        self.f_step.setToolTip("Which build step this drawing belongs to")
+        self.f_step.currentIndexChanged.connect(self.on_props)
+        self.f_link = QLabel()
+        self.f_link.setWordWrap(True)
+        unlink = QPushButton("Unlink")
+        unlink.setToolTip("Remove this drawing's section line or detail circle from its main view")
+        unlink.clicked.connect(lambda: self._set_and_refresh(parent=None, marker=None))
         self.f_name = QLineEdit()
         self.f_name.editingFinished.connect(self.on_props)
         self.f_kind = QComboBox()
@@ -678,7 +890,14 @@ class MainWindow(QMainWindow):
         clear_crop.clicked.connect(lambda: self._set_and_refresh(crop=None))
         clear_axis = QPushButton("Clear axis")
         clear_axis.clicked.connect(lambda: self._set_and_refresh(axis=None))
+        clear_origin = QPushButton("Clear origin")
+        clear_origin.clicked.connect(lambda: self._set_and_refresh(origin=None))
         f.addRow("Name", self.f_name)
+        f.addRow("Step", self.f_step)
+        lrow = QHBoxLayout()
+        lrow.addWidget(self.f_link, 1)
+        lrow.addWidget(unlink)
+        f.addRow("Linked to", lrow)
         f.addRow("Kind", self.f_kind)
         f.addRow("Section plane", self.f_plane)
         f.addRow("Section makes", self.f_mode)
@@ -697,6 +916,7 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout()
         row.addWidget(clear_crop)
         row.addWidget(clear_axis)
+        row.addWidget(clear_origin)
         f.addRow(row)
         lay.addWidget(box)
 
@@ -718,8 +938,9 @@ class MainWindow(QMainWindow):
         brow.addWidget(b_edit)
         brow.addWidget(b_del)
         dl.addLayout(brow)
-        hint = QLabel("Dimension tool: drag between two points on the drawing and type the real size. "
-                      "Every dimension is met exactly; the drawing fills in the rest.")
+        hint = QLabel("Dimension / Ø / R / Angle tools: drag on the drawing and type the real size. "
+                      "Every dimension is met exactly; the drawing fills in the rest. Angles fix the "
+                      "proportions of a direction that has no length dimension.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color: gray")
         dl.addWidget(hint)
@@ -730,7 +951,6 @@ class MainWindow(QMainWindow):
         b_remove.clicked.connect(self.remove_view)
         vrow.addWidget(b_remove)
         lay.addLayout(vrow)
-        self._set_panel_enabled(False)
         return w
 
     def _set_panel_enabled(self, on: bool):
@@ -740,8 +960,14 @@ class MainWindow(QMainWindow):
     # ---- helpers
     @property
     def current(self) -> View | None:
-        r = self.list.currentRow()
-        return self.project.views[r] if 0 <= r < len(self.project.views) else None
+        return self.project.view_by_id(self._cur_view)
+
+    @property
+    def current_step(self) -> Step:
+        v = self.current
+        if v is not None:
+            return self.project.step_of(v)
+        return next((st for st in self.project.steps if st.id == self._cur_step), self.project.steps[-1])
 
     def _mark_dirty(self):
         self.dirty = True
@@ -751,19 +977,164 @@ class MainWindow(QMainWindow):
         name = os.path.basename(self.project.path) if self.project.path else "untitled"
         self.setWindowTitle(f"SketchCAD – {name}{' *' if self.dirty else ''}")
 
-    def _refresh_list(self, select: int | None = None):
-        self.list.blockSignals(True)
-        self.list.clear()
-        for v in self.project.views:
-            pm = QPixmap(v.image_path)
-            it = QListWidgetItem(QIcon(pm.scaled(72, 72, Qt.KeepAspectRatio, Qt.SmoothTransformation)),
-                                 f"{v.name or os.path.basename(v.image_path)}\n[{v.kind}]")
-            self.list.addItem(it)
-        self.list.blockSignals(False)
-        if select is not None and self.project.views:
-            self.list.setCurrentRow(min(select, len(self.project.views) - 1))
-        elif not self.project.views:
-            self.select_view(-1)
+    def _view_text(self, v: View) -> str:
+        extra = ""
+        if v.kind == "section" and v.effective_section_mode() == "loft":
+            extra = " (station from line)" if v.parent and v.marker else f" @ {v.station:g}{'°' if v.axis else ' mm'}"
+        return f"{v.name or os.path.basename(v.image_path)}\n[{v.kind}]{extra}"
+
+    def _refresh_tree(self):
+        """Steps at the top level; each step's drawings under it; sections and details linked to a
+        drawing under that drawing."""
+        self.tree.blockSignals(True)
+        self.tree.clear()
+        select = None
+        icons = {}
+        for i, st in enumerate(self.project.steps):
+            status = self._step_status.get(st.id, "")
+            it = QTreeWidgetItem([f"{i + 1}. {st.name}  [{st.op}]{'' if st.enabled else '  (off)'}  {status}"])
+            f = it.font(0)
+            f.setBold(True)
+            it.setFont(0, f)
+            it.setData(0, Qt.UserRole, ("step", st.id))
+            self.tree.addTopLevelItem(it)
+            if self._cur_view is None and st.id == self._cur_step:
+                select = it
+            in_step = self.project.views_in_step(st)
+            ids = {v.id for v in in_step}
+
+            def add(v, parent_item):
+                nonlocal select
+                if v.image_path not in icons:
+                    pm = QPixmap(v.image_path)
+                    icons[v.image_path] = QIcon(pm.scaled(48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+                ci = QTreeWidgetItem([self._view_text(v)])
+                ci.setIcon(0, icons[v.image_path])
+                ci.setData(0, Qt.UserRole, ("view", v.id))
+                parent_item.addChild(ci)
+                if v.id == self._cur_view:
+                    select = ci
+                for c in self.project.children(v):
+                    if c.id in ids:
+                        add(c, ci)
+
+            for v in in_step:
+                if not (v.parent and v.parent in ids):
+                    add(v, it)
+            it.setExpanded(True)
+        self.tree.expandAll()
+        self.tree.blockSignals(False)
+        if select is not None:
+            self.tree.setCurrentItem(select)
+        self._show_selection()
+
+    def _on_tree_select(self, item, _prev=None):
+        if item is None:
+            return
+        kind, ident = item.data(0, Qt.UserRole)
+        if kind == "step":
+            self._cur_step, self._cur_view = ident, None
+        else:
+            self._cur_view = ident
+            v = self.current
+            self._cur_step = self.project.step_of(v).id if v else None
+        self._show_selection()
+
+    def _show_selection(self):
+        v = self.current
+        if v is not None:
+            self.side_stack.setCurrentIndex(0)
+            self.select_view()
+        else:
+            self.canvas.show_view(None)
+            self.side_stack.setCurrentIndex(1)
+            st = self.current_step
+            for wd in (self.s_name, self.s_op, self.s_enabled, *self.s_off):
+                wd.blockSignals(True)
+            self.s_name.setText(st.name)
+            self.s_op.setCurrentText(st.op)
+            self.s_enabled.setChecked(st.enabled)
+            for sp, val in zip(self.s_off, st.offset):
+                sp.setValue(val)
+            for wd in (self.s_name, self.s_op, self.s_enabled, *self.s_off):
+                wd.blockSignals(False)
+            self._set_panel_enabled(True)
+
+    def _tree_menu(self, pos):
+        item = self.tree.itemAt(pos)
+        menu = QMenu(self)
+        menu.addAction("New step", self.add_step)
+        menu.addAction("Add images to this step…", self.add_images)
+        if item is not None and item.data(0, Qt.UserRole)[0] == "step":
+            menu.addAction("Build to here", self.build_to_here)
+            menu.addAction("Delete step", self.delete_step)
+        elif item is not None:
+            menu.addAction("Remove this drawing", self.remove_view)
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    # ---- steps
+    def add_step(self):
+        name, ok = QInputDialog.getText(self, "New step", "Name of the step (e.g. Head, Stone seat, Gallery):",
+                                        text=f"Step {len(self.project.steps) + 1}")
+        if not ok:
+            return None
+        op, ok = QInputDialog.getItem(self, "New step", "This step's drawings will…",
+                                      ["add material", "cut material away", "intersect (keep the overlap)"], 0, False)
+        if not ok:
+            return None
+        st = Step(name.strip() or f"Step {len(self.project.steps) + 1}",
+                  {"a": "add", "c": "cut", "i": "intersect"}[op[0]])
+        self.project.steps.append(st)
+        self._cur_step, self._cur_view = st.id, None
+        self._mark_dirty()
+        self._refresh_tree()
+        return st
+
+    def add_images_new_step(self):
+        if self.add_step() is not None:
+            self.add_images()
+
+    def delete_step(self):
+        st = self.current_step
+        if len(self.project.steps) == 1:
+            QMessageBox.information(self, "Delete step", "The model needs at least one step.")
+            return
+        first = next(s for s in self.project.steps if s is not st)
+        for v in self.project.views_in_step(st):
+            v.step = first.id
+        self.project.steps.remove(st)
+        self._cur_step, self._cur_view = first.id, None
+        self._mark_dirty()
+        self._refresh_tree()
+
+    def move_step(self, delta: int):
+        st = self.current_step
+        i = self.project.steps.index(st)
+        j = i + delta
+        if 0 <= j < len(self.project.steps):
+            steps = self.project.steps
+            steps[i], steps[j] = steps[j], steps[i]
+            self._mark_dirty()
+            self._refresh_tree()
+
+    def on_step_props(self, *_):
+        st = self.current_step
+        st.name = self.s_name.text().strip() or st.name
+        st.op = self.s_op.currentText()
+        st.enabled = self.s_enabled.isChecked()
+        st.offset = [sp.value() for sp in self.s_off]
+        self._mark_dirty()
+        it = self.tree.currentItem()
+        if it is not None and it.data(0, Qt.UserRole)[0] == "step":
+            i = self.project.steps.index(st)
+            it.setText(0, f"{i + 1}. {st.name}  [{st.op}]{'' if st.enabled else '  (off)'}")
+
+    def clear_cache(self):
+        from .geometry import clear_cache
+        clear_cache(self.project)
+        self._step_status.clear()
+        self._refresh_tree()
+        self.statusBar().showMessage("Build cache cleared: the next build recomputes every step.", 5000)
 
     # ---- project actions
     def add_images(self):
@@ -772,16 +1143,20 @@ class MainWindow(QMainWindow):
         if not files:
             return
         guesses = ["front", "side", "top"]
-        start = len(self.project.views)
+        st = self.current_step
+        first = None
         for i, fpath in enumerate(files):
             base = os.path.splitext(os.path.basename(fpath))[0].lower()
             kind = next((k for k in VIEW_KINDS if k in base), None)
             if kind is None:
-                used = {v.kind for v in self.project.views}
+                used = {v.kind for v in self.project.views_in_step(st)}
                 kind = next((g for g in guesses if g not in used), "reference")
-            self.project.views.append(View(fpath, kind, os.path.splitext(os.path.basename(fpath))[0]))
+            v = View(fpath, kind, os.path.splitext(os.path.basename(fpath))[0], step=st.id)
+            self.project.views.append(v)
+            first = first or v
+        self._cur_view = first.id
         self._mark_dirty()
-        self._refresh_list(select=start)
+        self._refresh_tree()
         self.statusBar().showMessage("Check each view's Kind on the right, then add dimensions with the Dimension tool.")
 
     def open_dialog(self):
@@ -797,7 +1172,11 @@ class MainWindow(QMainWindow):
             return
         self.dirty = False
         self.shape = None
-        self._refresh_list(select=0)
+        self.canvas.project = self.project
+        self._step_status.clear()
+        self._cur_view = self.project.views[0].id if self.project.views else None
+        self._cur_step = self.project.steps[0].id
+        self._refresh_tree()
         self._update_title()
 
     def save(self):
@@ -815,15 +1194,19 @@ class MainWindow(QMainWindow):
             self.save()
 
     def remove_view(self):
-        r = self.list.currentRow()
-        if r < 0:
+        v = self.current
+        if v is None:
             return
-        del self.project.views[r]
+        for c in self.project.children(v):
+            c.parent, c.marker = None, None
+        self.project.views.remove(v)
+        self._cur_view = None
+        self._cur_step = self.project.step_of(v).id if v.step else self.project.steps[0].id
         self._mark_dirty()
-        self._refresh_list(select=max(0, r - 1))
+        self._refresh_tree()
 
     # ---- selection and properties
-    def select_view(self, row: int):
+    def select_view(self):
         v = self.current
         self._set_panel_enabled(v is not None)
         self.canvas.selected_dim = -1
@@ -832,9 +1215,15 @@ class MainWindow(QMainWindow):
             return
         widgets = (self.f_name, self.f_kind, self.f_plane, self.f_use, self.f_flip_h, self.f_flip_v,
                    self.f_holes, self.f_thresh, self.f_gaps, self.f_mode, self.f_station, self.f_follow,
-                   self.f_fit, self.f_smoothing, self.f_corner)
+                   self.f_fit, self.f_smoothing, self.f_corner, self.f_step)
         for wd in widgets:
             wd.blockSignals(True)
+        self.f_step.clear()
+        self.f_step.addItems([f"{i + 1}. {st.name}" for i, st in enumerate(self.project.steps)])
+        self.f_step.setCurrentIndex(self.project.steps.index(self.project.step_of(v)))
+        par = self.project.view_by_id(v.parent)
+        self.f_link.setText(f"{par.name or par.kind} ({'detail circle' if v.kind == 'detail' else 'section line'})"
+                            if par and v.marker else "—")
         self.f_name.setText(v.name)
         self.f_kind.setCurrentText(v.kind)
         self.f_plane.setCurrentText(v.section_plane)
@@ -865,7 +1254,9 @@ class MainWindow(QMainWindow):
         self.f_plane.setEnabled(sec)
         self.f_mode.setEnabled(sec)
         loft = sec and v.section_mode == "loft"
-        self.f_station.setEnabled(loft)
+        self.f_station.setEnabled(loft and not (v.parent and v.marker))
+        self.f_station.setToolTip("Set by the section line on its main view" if v.parent and v.marker
+                                  else "Typed station: degrees around the axis, or mm along the normal")
         self.f_station.setSuffix("°" if v.axis else " mm")
         self.f_follow.setEnabled(loft and bool(v.axis))
         self.f_help.setText(KIND_HELP.get(v.kind, ""))
@@ -890,9 +1281,15 @@ class MainWindow(QMainWindow):
         v.follow_path = self.f_follow.isChecked()
         v.threshold = self.f_thresh.value()
         v.close_gaps = self.f_gaps.value()
-        it = self.list.currentItem()
+        new_step = self.project.steps[self.f_step.currentIndex()] if self.f_step.currentIndex() >= 0 else None
+        if new_step is not None and new_step is not self.project.step_of(v):
+            v.step = new_step.id
+            self._mark_dirty()
+            self._refresh_tree()
+            return
+        it = self.tree.currentItem()
         if it:
-            it.setText(f"{v.name or os.path.basename(v.image_path)}\n[{v.kind}]")
+            it.setText(0, self._view_text(v))
         self._sync_kind_ui()
         self._mark_dirty()
         self.outline_timer.start()
@@ -917,7 +1314,7 @@ class MainWindow(QMainWindow):
             from .geometry import view_mask
             import cv2 as _cv2
             gray = _cv2.imread(v.image_path, _cv2.IMREAD_GRAYSCALE)
-            mask, _ = view_mask(v, gray)
+            mask, _ = view_mask(v, gray, self.project)
             ols = outlines(mask, self.project.settings.min_area_frac)
             n = len(ols)
             self.canvas.set_outline(mask)
@@ -964,6 +1361,69 @@ class MainWindow(QMainWindow):
             self.outline_timer.start()
 
     # ---- canvas tool results
+    def on_drawn(self, tool: str, data):
+        v = self.current
+        if not v:
+            return
+        if tool == "dimension":
+            self.on_dimension_added(data)
+        elif tool == "angle":
+            vx, vy, x2, y2, x3, y3 = data
+            self.on_dimension_added(Dimension(vx, vy, x2, y2, 0.0, "ang", "", x3, y3))
+        elif tool == "crop":
+            self._set_and_refresh(crop=data)
+        elif tool == "origin":
+            self._set_and_refresh(origin=data)
+            self.statusBar().showMessage("Origin set: this drawing's outline is placed relative to it.", 5000)
+        elif tool == "axis":
+            if v.kind != "section":
+                QMessageBox.information(self, "Revolve axis",
+                                        "A revolve axis only applies to section views. Set Kind to 'section' first.")
+                return
+            self._set_and_refresh(axis=data)
+        elif tool == "detail_boundary":
+            if v.kind != "detail":
+                QMessageBox.information(self, "Detail boundary", "Use this on the detail drawing itself "
+                                        "(Kind = detail). On the main view, use Detail circle.")
+                return
+            self._set_and_refresh(boundary=data)
+        elif tool in ("section_line", "detail_circle"):
+            self._link_child(v, tool, data)
+
+    def _link_child(self, parent: View, tool: str, marker):
+        want = "section" if tool == "section_line" else "detail"
+        cands = [c for c in self.project.views if c.kind == want and c is not parent]
+        labels = [f"{c.name or os.path.basename(c.image_path)}"
+                  + (" (already linked: will move here)" if c.parent else "") for c in cands]
+        labels.append(f"Add a new {want} image…")
+        choice, ok = QInputDialog.getItem(self, f"Link {want}", f"Which {want} drawing does this belong to?",
+                                          labels, 0, False)
+        if not ok:
+            return
+        if choice == labels[-1]:
+            f, _ = QFileDialog.getOpenFileName(self, f"{want.title()} drawing", "",
+                                               "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp)")
+            if not f:
+                return
+            child = View(f, want, os.path.splitext(os.path.basename(f))[0], step=parent.step)
+            if want == "section":
+                child.section_mode = "loft"
+                child.section_plane = "side" if parent.kind == "front" else "front"
+            self.project.views.append(child)
+        else:
+            child = cands[labels.index(choice)]
+        child.parent, child.marker = parent.id, marker
+        if want == "section" and child.section_mode == "auto":
+            child.section_mode = "loft"
+        self._mark_dirty()
+        self._refresh_tree()
+        self.canvas.redraw_overlays()
+        hint = ("Now open the section and draw its revolve axis if it goes around the ring."
+                if want == "section" and not child.axis else
+                "Now open the detail and draw its Detail boundary circle around the same area."
+                if want == "detail" and not child.boundary else "")
+        self.statusBar().showMessage(f"Linked {child.name or want} to {parent.name or parent.kind}. {hint}", 8000)
+
     def on_dimension_added(self, d: Dimension):
         v = self.current
         if not v:
@@ -977,27 +1437,16 @@ class MainWindow(QMainWindow):
         self._refresh_dims()
         self.canvas.redraw_overlays()
 
-    def on_crop(self, rect):
-        self._set_and_refresh(crop=rect)
-
-    def on_axis(self, line):
-        v = self.current
-        if v and v.kind != "section":
-            QMessageBox.information(self, "Revolve axis",
-                                    "A revolve axis only applies to section views. Set Kind to 'section' first.")
-            return
-        self._set_and_refresh(axis=line)
-
     def _refresh_dims(self):
         v = self.current
         self.dim_table.blockSignals(True)
         self.dim_table.setRowCount(0)
         if v:
-            names = {"h": "horizontal", "v": "vertical", "a": "aligned"}
+            names = DIM_NAMES
             for d in v.dimensions:
                 r = self.dim_table.rowCount()
                 self.dim_table.insertRow(r)
-                for c, txt in enumerate((d.label, f"{d.value:g}", names[d.orient])):
+                for c, txt in enumerate((d.label, d.text().split("  ")[0], names.get(d.orient, d.orient))):
                     it = QTableWidgetItem(txt)
                     it.setFlags(it.flags() & ~Qt.ItemIsEditable)
                     self.dim_table.setItem(r, c, it)
@@ -1036,26 +1485,32 @@ class MainWindow(QMainWindow):
         super().keyPressEvent(e)
 
     # ---- build / export
-    def build_model(self):
+    def build_to_here(self):
+        self.build_model(upto=self.current_step.id)
+
+    def build_model(self, upto: str | None = None):
         if self._thread is not None:
             return
         self.build_action.setEnabled(False)
         self.statusBar().showMessage("Building the 3D model… (this can take a few seconds)")
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self._thread = QThread(self)
-        self._worker = BuildWorker(self.project)
+        self._worker = BuildWorker(self.project, upto if isinstance(upto, str) else None)
+        self._worker.progress.connect(lambda t: self.statusBar().showMessage(f"Building… {t}"))
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.done.connect(self._on_built)
         self._thread.start()
 
-    def _on_built(self, shape, issues):
+    def _on_built(self, shape, issues, steps):
         QApplication.restoreOverrideCursor()
         self._thread.quit()
         self._thread.wait()
         self._thread = None
         self.build_action.setEnabled(True)
         self.preview.show_issues(issues)
+        self._step_status = {r.step_id: ("✓ reused" if r.cached else "✓ built") for r in steps}
+        self._refresh_tree()
         if shape is None:
             self.statusBar().showMessage("Build stopped: see the problems listed under the 3D view.")
             self.tabs.setCurrentWidget(self.preview)
@@ -1066,6 +1521,9 @@ class MainWindow(QMainWindow):
         self.shape = shape
         x, y, z = bbox(shape)
         text = f"Model: {x:.2f} × {y:.2f} × {z:.2f} mm (X width × Y depth × Z height), volume {volume(shape):.1f} mm³"
+        if steps:
+            reused = sum(r.cached for r in steps)
+            text += f"  ·  {len(steps)} step(s), {reused} reused unchanged"
         verts, faces = mesh(shape)
         self.preview.show_mesh(verts, faces, text)
         self.tabs.setCurrentWidget(self.preview)

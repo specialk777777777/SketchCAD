@@ -69,8 +69,13 @@ def turning(pts: np.ndarray, w: int) -> np.ndarray:
 
 
 def find_corners(pts: np.ndarray, corner_angle: float, w: int) -> list[int]:
-    t = turning(pts, w)
+    """Corners at several scales: a pen rounds corners over a short distance, so the turn is
+    measured over windows up to ~0.4 mm, but never so wide that a small circle looks cornered
+    (a window of 1/24 of the loop sees 30 degrees of a circle)."""
     n = len(pts)
+    w_max = max(w, min(10, n // 24))
+    t = np.max([turning(pts, k) for k in sorted({w, (w + w_max) // 2, w_max})], axis=0)
+    w = w_max
     cand = [i for i in np.argsort(-t) if t[i] >= corner_angle]
     taken = np.zeros(n, bool)
     corners = []
@@ -101,11 +106,12 @@ def _decimate(piece: np.ndarray, max_pts: int) -> np.ndarray:
 
 
 def fit_outline(pts: np.ndarray, mode: str = "corners", smoothing: int = 3,
-                corner_angle: float = 35.0, scale: float = 1.0) -> list[Segment]:
+                corner_angle: float = 35.0, scale: float = 1.0, px_mm: float = 0.0) -> list[Segment]:
     """Fit a closed outline (N x 2) with clean curve segments, counter-clockwise.
-    scale = mm per input unit (1 for mm; e.g. 0.05 to fit pixel outlines for a preview)."""
+    scale = mm per input unit (1 for mm; e.g. 0.05 to fit pixel outlines for a preview).
+    px_mm = size of one image pixel in mm, so pen wobble of a couple of pixels is tolerated."""
     if scale != 1.0:
-        segs = fit_outline(np.asarray(pts, float) * scale, mode, smoothing, corner_angle)
+        segs = fit_outline(np.asarray(pts, float) * scale, mode, smoothing, corner_angle, px_mm=scale)
         return [Segment(sg.kind, sg.pts / scale) for sg in segs]
     pts = np.asarray(pts, float)
     if signed_area(pts) < 0:
@@ -129,7 +135,7 @@ def fit_outline(pts: np.ndarray, mode: str = "corners", smoothing: int = 3,
     if len(corners) < 2:
         k = int(np.clip(P / 0.6, 24, 160))
         return [Segment("loop", resample_closed(sm, k))]
-    straight_tol = max(0.01, 0.004 * P)
+    straight_tol = max(0.01, 0.004 * P, 2.5 * px_mm)
     # corner positions: the drawn (unsmoothed) point, slightly denoised
     soft = smooth_closed(base, 1.0)
     pieces = []

@@ -5,3 +5,6 @@ __pycache__/
 examples/ring/
 *.stl
 *.step
+.sketchcad_cache/
+examples/tapered/
+examples/signet/

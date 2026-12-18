@@ -32,8 +32,13 @@ def ink_mask(gray: np.ndarray, threshold: int = 0) -> np.ndarray:
     """Binary mask (uint8 0/255) of drawn strokes. Handles uneven lighting in photos."""
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
     # Flatten uneven lighting: divide by a heavily blurred background estimate.
-    k = max(31, (min(gray.shape) // 8) | 1)
-    bg = cv2.morphologyEx(blur, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    # (estimated at quarter size: a big closing is slow and the background is smooth anyway)
+    h, w = gray.shape
+    q = 4
+    small = cv2.resize(blur, (max(1, w // q), max(1, h // q)), interpolation=cv2.INTER_AREA)
+    k = max(9, (min(small.shape) // 8) | 1)
+    bg = cv2.morphologyEx(small, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    bg = cv2.resize(cv2.GaussianBlur(bg, (5, 5), 0), (w, h), interpolation=cv2.INTER_LINEAR)
     norm = cv2.divide(blur, bg, scale=255)
     if threshold > 0:
         _, m = cv2.threshold(norm, threshold, 255, cv2.THRESH_BINARY_INV)
@@ -47,36 +52,48 @@ def ink_mask(gray: np.ndarray, threshold: int = 0) -> np.ndarray:
 MAX_WORK_PX = 1800
 
 
-def filled_mask(view: View, gray: np.ndarray | None = None) -> np.ndarray:
-    """Filled silhouette mask (uint8 0/255) for a view, in full-image coordinates.
-    Big photos are processed at reduced size and scaled back up."""
-    if gray is None:
-        gray = load_gray(view.image_path)
-    h0, w0 = gray.shape
-    f = min(1.0, MAX_WORK_PX / max(h0, w0))
+def work_scale(shape) -> float:
+    """Big photos are processed at reduced size; this is the factor (<= 1)."""
+    return min(1.0, MAX_WORK_PX / max(shape))
+
+
+def view_ink(view: View, gray: np.ndarray) -> tuple[np.ndarray, float]:
+    """Ink mask at working resolution, cropped. Returns (ink, scale factor from full res)."""
+    f = work_scale(gray.shape)
     if f < 1.0:
-        small = cv2.resize(gray, (int(w0 * f), int(h0 * f)), interpolation=cv2.INTER_AREA)
-        import copy
-        v2 = copy.copy(view)
-        v2.crop = [c * f for c in view.crop] if view.crop else None
-        m = _filled_mask_work(v2, small)
-        big = cv2.resize(m, (w0, h0), interpolation=cv2.INTER_LINEAR)
-        return np.where(big > 127, 255, 0).astype(np.uint8)
-    return _filled_mask_work(view, gray)
-
-
-def _filled_mask_work(view: View, gray: np.ndarray) -> np.ndarray:
+        h0, w0 = gray.shape
+        gray = cv2.resize(gray, (int(w0 * f), int(h0 * f)), interpolation=cv2.INTER_AREA)
     ink = ink_mask(gray, view.threshold)
     if view.crop:
-        x, y, w, h = [int(round(c)) for c in view.crop]
+        x, y, w, h = [int(round(c * f)) for c in view.crop]
         keep = np.zeros_like(ink)
         keep[max(0, y):y + h, max(0, x):x + w] = 255
         ink = cv2.bitwise_and(ink, keep)
+    return ink, f
+
+
+def fill_ink(view: View, ink: np.ndarray, full_shape) -> np.ndarray:
+    """Close gaps and fill an ink mask; returns the filled mask at full resolution."""
     if view.close_gaps > 0:
         g = view.close_gaps
         ink = cv2.morphologyEx(ink, cv2.MORPH_CLOSE,
                                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1, 2 * g + 1)))
-    return fill_even_odd(ink, holes=view.holes)
+    m = fill_even_odd(ink, holes=view.holes)
+    if m.shape != tuple(full_shape):
+        big = cv2.resize(m, (full_shape[1], full_shape[0]), interpolation=cv2.INTER_LINEAR)
+        m = np.where(big > 127, 255, 0).astype(np.uint8)
+    return m
+
+
+def filled_mask(view: View, gray: np.ndarray | None = None, splice=None) -> np.ndarray:
+    """Filled silhouette mask (uint8 0/255) for a view, in full-image coordinates.
+    splice(ink, f) may replace parts of the ink (detail views) before filling."""
+    if gray is None:
+        gray = load_gray(view.image_path)
+    ink, f = view_ink(view, gray)
+    if splice is not None:
+        ink = splice(ink, f)
+    return fill_ink(view, ink, gray.shape)
 
 
 def fill_even_odd(ink: np.ndarray, holes: bool = True) -> np.ndarray:

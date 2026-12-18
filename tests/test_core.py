@@ -118,3 +118,57 @@ def test_tapered_ring_loft(tmp_path):
     assert x == pytest.approx(17.5 + 2 * 2.0, abs=0.4)  # hole + side thickness both sides
     assert z == pytest.approx(16.5 + 3.0 + 1.6, abs=0.4)
     assert res.shape.isValid()
+
+
+def test_signet_steps_and_cache(tmp_path):
+    subprocess.check_call([sys.executable, os.path.join(ROOT, "examples", "make_signet_ring.py"), str(tmp_path)])
+    from sketchcad.geometry import _MEM_CACHE, bbox, build_report, volume
+    p = Project.load(str(tmp_path / "signet.sketchcad.json"))
+    _MEM_CACHE.clear()
+    res = build_report(p)
+    x, y, z = bbox(res.shape)
+    assert x == pytest.approx(21.0, abs=0.3)           # band Ø21 (diameter dimensions)
+    assert y == pytest.approx(10.0, abs=0.3)           # signet plate depth
+    assert z == pytest.approx(10.5 + 12.5, abs=0.3)    # band bottom to plate top, placed by origins
+    assert [s.cached for s in res.steps] == [False, False, False]
+    full = volume(res.shape)
+    # Build only up to the head: no seat cut, so more material.
+    head = build_report(p, upto=p.steps[1].id)
+    assert volume(head.shape) > full + 20              # seat: pi*3^2*1 ~ 28 mm^3
+    # Second build: every step comes from the cache (memory, then disk after a restart).
+    again = build_report(p)
+    assert all(s.cached for s in again.steps)
+    _MEM_CACHE.clear()
+    assert all(s.cached for s in build_report(p).steps)
+    # Editing one step rebuilds only that step.
+    p.views[-1].dimensions[0].value = 7.0
+    edited = build_report(p)
+    assert [s.cached for s in edited.steps] == [True, True, False]
+
+
+def test_angle_dimension_sets_missing_axis_scale():
+    from sketchcad.geometry import _angle_ratio
+    # A 45 degree corner drawn squashed: arms (10, 0) and (10, 5) px; u scale 1 mm/px known.
+    su, sv = _angle_ratio([(np.array([10.0, 0]), np.array([10.0, 5.0]), 45.0)], 1.0, None)
+    assert sv == pytest.approx(2.0, rel=0.02)
+
+
+def test_detail_drawing_is_spliced_into_its_parent(tmp_path):
+    from sketchcad.geometry import view_mask
+    par = np.full((300, 300), 240, np.uint8)
+    cv2.rectangle(par, (50, 50), (250, 250), 20, 3)     # plain square; the corner has no notch
+    det = np.full((300, 300), 240, np.uint8)
+    # Detail: the top-right corner, 3x bigger, with a square notch cut into it.
+    # In detail px, the parent's corner (250, 50) sits at (150, 150); scale 3.
+    pts = np.array([[0, 150], [90, 150], [90, 210], [150, 210], [150, 300]], np.int32)
+    cv2.polylines(det, [pts], False, 20, 6)
+    cv2.imwrite(str(tmp_path / "p.png"), par)
+    cv2.imwrite(str(tmp_path / "d.png"), det)
+    pv = View(str(tmp_path / "p.png"), "front", "P")
+    dv = View(str(tmp_path / "d.png"), "detail", "D", parent=pv.id, marker=[250, 50, 40], boundary=[150, 150, 120])
+    proj = Project([pv, dv])
+    plain, _ = view_mask(View(str(tmp_path / "p.png"), "front"), None)
+    spliced, _ = view_mask(pv, None, proj)
+    # The notch (detail x 90..150, y 150..210 -> parent x 230..250, y 50..70) is now empty.
+    assert plain[60, 245] == 255 and spliced[60, 245] == 0
+    assert spliced[150, 150] == 255

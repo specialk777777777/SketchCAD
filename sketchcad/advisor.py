@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 
 from .model import Project
-from .silhouette import filled_mask, ink_mask, load_gray
+from .silhouette import load_gray, view_ink
 
 AXIS_NAME = {"X": "width (X)", "Y": "depth (Y)", "Z": "height (Z)"}
 
@@ -30,20 +30,32 @@ class Issue:
 
 
 def check(project: Project) -> list[Issue]:
-    from .geometry import GEOMETRY_KINDS, BuildError, _dim_intervals, prepare, view_mask
+    from .geometry import (GEOMETRY_KINDS, BuildError, _dim_intervals, _dims_with_details, geometry_views,
+                           prepare, view_mask)
     from .scaling import solve_axis
 
     issues: list[Issue] = []
     views = [v for v in project.views if v.use_in_model and v.kind in GEOMETRY_KINDS]
     for v in project.views:
+        name = v.name or v.kind
         if v.kind == "detail":
-            issues.append(Issue("info", v.name or v.kind, "Detail views are kept for reference but "
-                                "don't shape the model yet. Put key sizes from it on a main view."))
+            if not v.parent or not v.marker:
+                issues.append(Issue("warning", name, "This detail isn't linked to a view yet. Select the "
+                                    "main view, use the Detail circle tool around the area it enlarges, "
+                                    "and pick this detail."))
+            elif not v.boundary:
+                issues.append(Issue("warning", name, "Draw the detail's own circle (Detail boundary tool) "
+                                    "around the same area on this image, so it can be lined up."))
+        if v.parent and not project.view_by_id(v.parent):
+            issues.append(Issue("warning", name, "It's linked to a view that was removed."))
+        if v.kind == "section" and v.section_mode == "loft" and not v.parent:
+            issues.append(Issue("info", name, f"Loft station is typed in ({v.station:g}). Drawing a section "
+                                "line on the main view sets it for you and keeps it in sync."))
     if not views:
         issues.append(Issue("error", None, "No view is used for the model. Set a view's kind to "
                             "front, side, top or section."))
         return issues
-    if not any(v.dimensions for v in views):
+    if not any(_dims_with_details(project, v) for v in views):
         issues.append(Issue("error", None, "There are no dimensions, so the model has no real size. "
                             "Add at least one with the Dimension tool."))
 
@@ -61,20 +73,27 @@ def check(project: Project) -> list[Issue]:
             extrude_normals.add(n)
         shown[r] += 1
         shown[u] += 1
-        for d in v.dimensions:
-            if d.orient == "h":
+        for d in _dims_with_details(project, v):
+            if d.orient in ("h", "d", "r"):
                 dimensioned[r] += 1
-            elif d.orient == "v":
+            if d.orient in ("v", "d", "r"):
                 dimensioned[u] += 1
         if v.kind == "section" and mode == "revolve" and not v.axis:
             issues.append(Issue("warning", v.name or v.kind, "Set to revolve but no axis is drawn, "
                                 "so it is extruded instead. Draw the centre line with the Revolve axis tool."))
         if v.kind == "section" and v.section_mode == "loft" and not v.axis:
             pass  # linear loft, checked below
-    if not has_3d and len(extrude_normals) < 2:
-        issues.append(Issue("error", None, "Only one viewing direction is used, so the part has no "
-                            "depth. Add a second view (front + side, or front + top), or a section "
-                            "with a revolve axis."))
+    for st in project.steps:
+        sv = geometry_views(project, st) if st.enabled else []
+        if not sv:
+            continue
+        s3d = any(v.effective_section_mode() in ("revolve", "loft") and v.axis for v in sv)
+        sn = {v.frame()[2] for v in sv if v.effective_section_mode() == "extrude"}
+        if not s3d and len(sn) < 2:
+            where = f"step '{st.name}'" if len(project.steps) > 1 else "the model"
+            issues.append(Issue("error", None, f"Only one viewing direction is used in {where}, so it has "
+                                "no depth. Add a second view (front + side, or front + top), or a "
+                                "section with a revolve axis."))
     for ax in "XYZ":
         if shown[ax] and not dimensioned[ax]:
             issues.append(Issue("warning", None, f"No dimension sets the {AXIS_NAME[ax]}. Its size comes "
@@ -102,13 +121,6 @@ def check(project: Project) -> list[Issue]:
     if len(axis_lofts) == 2:
         issues.append(Issue("info", None, "Two around-axis stations blend symmetrically. Add sections at "
                             "the sides (90° and 270°) for more control over the shank."))
-    angles = sorted(v.station % 360 for v in axis_lofts)
-    if len(angles) >= 2:
-        gaps = np.diff(angles + [angles[0] + 360])
-        if gaps.max() > 180:
-            issues.append(Issue("warning", None, f"Around-axis stations leave a {gaps.max():.0f}° gap. "
-                                "The shape there is guessed; add a section in the gap."))
-
     # Per-view image checks: outline found, stray ink, conflicting dimensions.
     for v in views:
         name = v.name or v.kind
@@ -117,18 +129,15 @@ def check(project: Project) -> list[Issue]:
         except FileNotFoundError as ex:
             issues.append(Issue("error", name, str(ex)))
             continue
-        mask, _ = view_mask(v, gray)
+        mask, _ = view_mask(v, gray, project)
         if not mask.any():
             issues.append(Issue("error", name, "No closed outline found. Crop to the drawing, raise "
                                 "'Close gaps' if lines have breaks, or lower the ink threshold."))
             continue
-        ink = ink_mask(gray, v.threshold)
-        if v.crop:
-            x, y, w, h = [int(round(c)) for c in v.crop]
-            keep = np.zeros_like(ink)
-            keep[max(0, y):y + h, max(0, x):x + w] = 255
-            ink &= keep
-        full = filled_mask(v, gray)   # both sides of a revolve axis
+        ink, f = view_ink(v, gray)
+        if f < 1:
+            ink = cv2.resize(ink, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST)
+        full, _ = view_mask(v, gray, project, keep_both_sides=True)
         edge = cv2.morphologyEx(full, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8))
         near = cv2.dilate(edge, np.ones((15, 15), np.uint8))
         inside = cv2.dilate(full, np.ones((5, 5), np.uint8))
@@ -138,7 +147,7 @@ def check(project: Project) -> list[Issue]:
             issues.append(Issue("warning", name, f"{frac:.0%} of the ink lies outside the outline and is "
                                 "ignored (notes, hatching, or an outline that doesn't close). Crop it out "
                                 "or raise 'Close gaps' if part of the shape is missing."))
-        hs, vs, _ = _dim_intervals(v, gray.shape)
+        hs, vs, _, _ = _dim_intervals(v, gray.shape, project)
         for label, iv in (("horizontal", hs), ("vertical", vs)):
             if len(iv) < 2:
                 continue
@@ -150,17 +159,33 @@ def check(project: Project) -> list[Issue]:
                                     "spans the wrong points."))
 
     # Cross-view agreement on shared axes (only where both views are dimensioned on that axis).
-    if not any(i.level == "error" for i in issues):
+    for st in project.steps:
+        sv = geometry_views(project, st) if st.enabled else []
+        if not sv or any(i.level == "error" for i in issues):
+            continue
         try:
-            preps = prepare(project)
+            preps = prepare(project, sv)
         except BuildError as ex:
             issues.append(Issue("error", None, str(ex)))
             return issues
+        from .geometry import resolve_markers
+        link_warn: list[str] = []
+        resolve_markers(project, {pv.view.id: pv for pv in preps}, link_warn)
+        issues += [Issue("warning", None, w) for w in link_warn]
+        angles = sorted(pv.station % 360 for pv in preps if pv.mode == "loft" and pv.revolve_axis)
+        if len(angles) >= 2:
+            gaps = np.diff(angles + [angles[0] + 360])
+            if gaps.max() > 180:
+                issues.append(Issue("warning", None, f"Around-axis stations leave a {gaps.max():.0f}° gap. "
+                                    "The shape there is guessed; add a section in the gap."))
+            if len(set(np.round(angles, 1))) < len(angles):
+                issues.append(Issue("warning", None, "Two around-axis sections sit at the same angle. "
+                                    "Check their section lines or stations."))
         ext: dict[str, list] = {}
         for pv in preps:
             if pv.mode != "extrude":
                 continue
-            hs, vs, _ = _dim_intervals(pv.view, pv.shape_px)
+            hs, vs, _, _ = _dim_intervals(pv.view, pv.shape_px, project)
             pts = np.concatenate([o for o, _ in pv.outlines_mm])
             for col, iv in ((0, hs), (1, vs)):
                 if iv:
