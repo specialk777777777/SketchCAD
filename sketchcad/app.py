@@ -22,12 +22,13 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem,
                                QGraphicsView, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
-                               QPushButton, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
+                               QPushButton, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
                                QScrollArea, QStackedWidget, QTreeWidget, QTreeWidgetItem, QMenu,
                                QInputDialog,
                                QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
-from .model import (BLEND_MODES, FIT_MODES, SECTION_MODES, SECTION_PLANES, STEP_OPS, VIEW_KINDS,
+from .model import (BLEND_MODES, FIT_MODES, SECTION_MODES, SECTION_PLANES, STEP_OPS, SYMMETRY_MODES,
+                    VIEW_KINDS,
                     Dimension, Project, Relief, Settings, Step, View)
 from .curves import fit_outline
 from . import petrel_qt as P
@@ -229,6 +230,8 @@ class Canvas(QGraphicsView):
         self.active_relief: Relief | None = None
         self._relief_drag = None
         self._relief_pm_cache: dict = {}
+        self._handle_drag = None
+        self.keep_zoom = False      # next show_view keeps the zoom and scroll (undo/redo)
         self.set_tool("pan")
 
     # tools
@@ -238,6 +241,8 @@ class Canvas(QGraphicsView):
         self.setDragMode(QGraphicsView.ScrollHandDrag if tool == "pan" else QGraphicsView.NoDrag)
         self.viewport().setCursor(Qt.OpenHandCursor if tool == "pan" else
                                   Qt.SizeAllCursor if tool == "relief" else Qt.CrossCursor)
+        if self.view is not None:
+            self.redraw_overlays()      # grab handles show with Pan only
 
     def show_view(self, view: View | None):
         sc = self.scene()
@@ -246,6 +251,9 @@ class Canvas(QGraphicsView):
         self.fit_items = []
         self.relief_items = []
         self.image_item = self.outline_item = None
+        keep = self.keep_zoom and self.view is not None and view is not None \
+            and self.view.image_path == view.image_path
+        self.keep_zoom = False
         self.view = view
         if view is None:
             return
@@ -258,7 +266,8 @@ class Canvas(QGraphicsView):
         sc.setSceneRect(QRectF(pm.rect()).adjusted(-200, -200, 200, 200))
         self.redraw_overlays()
         self.draw_reliefs()
-        QTimer.singleShot(0, lambda: self.image_item and self.fitInView(self.image_item, Qt.KeepAspectRatio))
+        if not keep:
+            QTimer.singleShot(0, lambda: self.image_item and self.fitInView(self.image_item, Qt.KeepAspectRatio))
 
     def set_fit(self, fitted):
         """fitted: list of segment lists in image pixel coords (x right, y down)."""
@@ -367,6 +376,90 @@ class Canvas(QGraphicsView):
         for i, d in enumerate(v.dimensions):
             col = QColor(P.C["amber"]) if i == self.selected_dim else DIM_COLOR
             self.overlay_items += self._draw_dim(d, col, lw)
+        if self.tool == "pan":
+            for x, y, _ in self._handles():
+                hd = QGraphicsRectItem(-3.5, -3.5, 7, 7)
+                hd.setPen(QPen(QColor(P.C["bone_hi"]), 1))
+                hd.setBrush(QBrush(QColor(P.C["amber"])))
+                hd.setFlag(QGraphicsItem.ItemIgnoresTransformations)
+                hd.setPos(x, y)
+                hd.setZValue(6)
+                sc.addItem(hd)
+                self.overlay_items.append(hd)
+
+    # grab handles: in Pan mode every marker's points can be dragged to adjust it
+    def _handles(self):
+        """(x, y, move(x, y)) for each draggable point of the current view's markers."""
+        v = self.view
+        out = []
+        if v is None:
+            return out
+
+        def setter(obj, ax, ay):
+            def move(x, y):
+                setattr(obj, ax, x)
+                setattr(obj, ay, y)
+            return move
+
+        def list_pt(lst, i):
+            def move(x, y):
+                lst[i], lst[i + 1] = x, y
+            return move
+
+        def circle(lst):
+            cx, cy, r = lst
+
+            def centre(x, y):
+                lst[0], lst[1] = x, y
+
+            def edge(x, y):
+                lst[2] = max(1.0, float(np.hypot(x - lst[0], y - lst[1])))
+            return [(cx, cy, centre), (cx + r, cy, edge)]
+
+        for d in v.dimensions:
+            out += [(d.x1, d.y1, setter(d, "x1", "y1")), (d.x2, d.y2, setter(d, "x2", "y2"))]
+            if d.orient == "ang":
+                out.append((d.x3, d.y3, setter(d, "x3", "y3")))
+        if v.origin:
+            out.append((v.origin[0], v.origin[1], list_pt(v.origin, 0)))
+        if v.axis:
+            out += [(v.axis[0], v.axis[1], list_pt(v.axis, 0)), (v.axis[2], v.axis[3], list_pt(v.axis, 2))]
+        if v.boundary:
+            out += circle(v.boundary)
+        if v.crop:
+            c = v.crop
+
+            def corner(fx, fy):
+                def move(x, y):
+                    x0, y0, x1, y1 = c[0], c[1], c[0] + c[2], c[1] + c[3]
+                    if fx:
+                        x1 = x
+                    else:
+                        x0 = x
+                    if fy:
+                        y1 = y
+                    else:
+                        y0 = y
+                    c[:] = [min(x0, x1), min(y0, y1), abs(x1 - x0), abs(y1 - y0)]
+                return move
+            out += [(c[0] + fx * c[2], c[1] + fy * c[3], corner(fx, fy)) for fx in (0, 1) for fy in (0, 1)]
+        if self.project:
+            for ch in self.project.children(v):
+                if ch.marker and ch.kind == "detail" and len(ch.marker) == 3:
+                    out += circle(ch.marker)
+                elif ch.marker and len(ch.marker) == 4:
+                    out += [(ch.marker[0], ch.marker[1], list_pt(ch.marker, 0)),
+                            (ch.marker[2], ch.marker[3], list_pt(ch.marker, 2))]
+        return out
+
+    def _hit_handle(self, p: QPointF):
+        tol = 9.0 / max(1e-9, self.transform().m11())     # 9 screen pixels
+        best, bd = None, tol
+        for x, y, move in self._handles():
+            dd = float(np.hypot(p.x() - x, p.y() - y))
+            if dd <= bd:
+                best, bd = move, dd
+        return best
 
     # depth maps
     def _relief_pixmap(self, r: Relief):
@@ -550,6 +643,13 @@ class Canvas(QGraphicsView):
                 self.window().statusBar().showMessage(
                     "Select a depth map that isn't applied yet (or press 'Move again') to place it.", 5000)
                 return
+        if self.tool == "pan" and e.button() == Qt.LeftButton and self.view and self.image_item:
+            move = self._hit_handle(self._pt(e))
+            if move is not None:
+                self._handle_drag = move
+                self.setDragMode(QGraphicsView.NoDrag)
+                self.viewport().setCursor(Qt.ClosedHandCursor)
+                return
         if self.tool != "pan" and e.button() == Qt.LeftButton and self.view and self.image_item:
             if self._angle_pending is not None:
                 vtx, arm1 = self._angle_pending
@@ -571,6 +671,12 @@ class Canvas(QGraphicsView):
 
     def mouseMoveEvent(self, e):
         p = self._pt(e)
+        if self._handle_drag is not None:
+            self._handle_drag(p.x(), p.y())
+            self.redraw_overlays()
+            return
+        if self.tool == "pan" and not e.buttons() and self.view is not None:
+            self.viewport().setCursor(Qt.PointingHandCursor if self._hit_handle(p) else Qt.OpenHandCursor)
         if self._relief_drag is not None:
             s, x0, y0 = self._relief_drag
             r = self.active_relief
@@ -610,6 +716,11 @@ class Canvas(QGraphicsView):
         return QPointF(s.x(), p.y())
 
     def mouseReleaseEvent(self, e):
+        if self._handle_drag is not None and e.button() == Qt.LeftButton:
+            self._handle_drag = None
+            self.set_tool(self.tool)
+            self.drawn.emit("edited", None)
+            return
         if self._relief_drag is not None and e.button() == Qt.LeftButton:
             self._relief_drag = None
             self.viewport().setCursor(Qt.SizeAllCursor)
@@ -653,23 +764,96 @@ class Canvas(QGraphicsView):
 
 
 # ----------------------------------------------------------------------------- 3D preview
+LOOK_NAMES = {"metal": "Polished metal", "zebra": "Reflection stripes", "clay": "Clay (matte form)"}
+CAMERA_VIEWS = {"Front": (0.0, -90.0), "Side": (0.0, 0.0), "Top": (90.0, -90.0), "3/4": (25.0, -50.0)}
+
+
+def _qsettings():
+    from PySide6.QtCore import QSettings
+    return QSettings("SketchCAD", "SketchCAD")
+
+
+def load_lighting():
+    import json
+    from .lighting import Lighting
+    try:
+        return Lighting.from_dict(json.loads(_qsettings().value("preview/lighting", "{}") or "{}"))
+    except Exception:
+        return Lighting()
+
+
+def _make_gl_view(gl, preview):
+    class GLView(gl.GLViewWidget):
+        """The pyqtgraph view, with the lighting uniforms set before every paint and
+        Shift+drag moving the main light."""
+
+        def paint(self, **kw):
+            m = np.array(self.viewMatrix().data(), float).reshape(4, 4).T
+            _metal_shader()["u_p"] = preview.lighting.uniforms(m[:3, :3])
+            super().paint(**kw)
+
+        def mouseMoveEvent(self, ev):
+            if ev.buttons() == Qt.LeftButton and ev.modifiers() & Qt.ShiftModifier:
+                lpos = ev.position()
+                last = getattr(self, "mousePos", lpos)
+                self.mousePos = lpos
+                preview.drag_light(lpos.x() - last.x(), lpos.y() - last.y())
+                return
+            super().mouseMoveEvent(ev)
+
+    return GLView()
+
+
 class Preview3D(QWidget):
     def __init__(self):
         super().__init__()
+        self.lighting = load_lighting()
+        self._size_text = "Build the model to see it here."
+        self._volume = None
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        self.info = QLabel("Build the model to see it here.")
+        self.info = QLabel(self._size_text)
         self.info.setWordWrap(True)
         self.gl = None
+        bar = QHBoxLayout()
+        bar.setContentsMargins(4, 4, 4, 0)
+        for name in CAMERA_VIEWS:
+            b = QPushButton(name)
+            b.setToolTip(f"Look at the model from the {name.lower()}" if name != "3/4" else
+                         "Three-quarter view from the front right")
+            b.clicked.connect(lambda _=False, n=name: self.set_camera(n))
+            bar.addWidget(b)
+        b = QPushButton("Fit")
+        b.setToolTip("Zoom so the whole model fits")
+        b.clicked.connect(self.fit)
+        bar.addWidget(b)
+        self.grid_cb = QCheckBox("Grid")
+        self.grid_cb.setChecked(True)
+        self.grid_cb.toggled.connect(lambda on: self.grid is not None and self.grid.setVisible(on))
+        bar.addWidget(self.grid_cb)
+        bar.addStretch(1)
+        b = QPushButton("Save image…")
+        b.setToolTip("Save what the 3D view shows as a PNG picture")
+        b.clicked.connect(self.save_image)
+        bar.addWidget(b)
+        self.light_btn = QPushButton("Lighting ▸")
+        self.light_btn.setCheckable(True)
+        self.light_btn.setToolTip("Show or hide the lighting and metal controls")
+        bar.addWidget(self.light_btn)
+        lay.addLayout(bar)
+        mid = QHBoxLayout()
+        mid.setSpacing(0)
         try:
             import pyqtgraph.opengl as gl  # noqa: F401
             self._gl_mod = gl
-            self.gl = gl.GLViewWidget()
-            self.gl.setBackgroundColor(P.C["glass"])
-            self.gl.setCameraPosition(distance=60, elevation=25, azimuth=40)
-            lay.addWidget(self.gl, 1)
+            self.gl = _make_gl_view(gl, self)
+            self.gl.setCameraPosition(distance=60, elevation=25, azimuth=-50)
+            mid.addWidget(self.gl, 1)
         except Exception as ex:  # pragma: no cover - depends on the machine's OpenGL
             self.info.setText(f"3D preview unavailable ({ex}). Use 'Open in viewer' after building.")
+        self.light_panel = self._build_light_panel()
+        mid.addWidget(self.light_panel)
+        lay.addLayout(mid, 1)
         lay.addWidget(self.info)
         self.issues = QListWidget()
         self.issues.setMaximumHeight(140)
@@ -677,7 +861,207 @@ class Preview3D(QWidget):
         lay.addWidget(self.issues)
         self.mesh_item = None
         self.grid = None
+        show = _qsettings().value("preview/light_panel", "true") in (True, "true")
+        self.light_btn.toggled.connect(self._toggle_panel)
+        self.light_btn.setChecked(show)
+        self._toggle_panel(show)
+        self._sync_light_ui()
+        self._apply_background()
 
+    # ---- lighting panel
+    def _build_light_panel(self) -> QWidget:
+        from .lighting import BACKGROUNDS, METALS, MODES, PRESETS
+        box = QGroupBox(P.nameplate("Lighting", "Свет"))
+        f = QFormLayout(box)
+        self._light_widgets = []
+        self.l_preset = QComboBox()
+        self.l_preset.addItems(list(PRESETS) + ["Custom"])
+        self.l_preset.setToolTip("Ready-made lighting set-ups. Moving any control below makes it Custom.")
+        self.l_preset.activated.connect(self._on_preset)
+        f.addRow("Preset", self.l_preset)
+        self.l_mode = QComboBox()
+        for m in MODES:
+            self.l_mode.addItem(LOOK_NAMES[m], m)
+        self.l_mode.setToolTip("Polished metal: how the finished piece looks\n"
+                               "Reflection stripes: stripes bend smoothly on a fair surface and kink or\n"
+                               "wobble at lumps, flat spots and creases (the way car designers check)\n"
+                               "Clay: matte, shows the form without reflections")
+        self.l_mode.currentIndexChanged.connect(self._on_light_change)
+        f.addRow("Look", self.l_mode)
+        self.l_metal = QComboBox()
+        self.l_metal.addItems(list(METALS))
+        self.l_metal.setToolTip("Colour in the preview, and the metal the weight under the view is worked out for")
+        self.l_metal.currentIndexChanged.connect(self._on_light_change)
+        f.addRow("Metal", self.l_metal)
+        self.l_follow = QCheckBox("Lights turn with the view")
+        self.l_follow.setToolTip("On: the lights stay where they are on screen while you turn the model.\n"
+                                 "Off: the lights stay put over the model like a bench lamp, so turning\n"
+                                 "the model sweeps the reflections across it.")
+        self.l_follow.toggled.connect(self._on_light_change)
+        f.addRow(self.l_follow)
+        self.l_sliders = {}
+        for key, label, lo, hi, scale, tip in (
+                ("key_az", "Light direction", -180, 180, 1, "Where the main light comes from, around the model"),
+                ("key_el", "Light height", -80, 90, 1, "How high the main light is (90 = straight above)"),
+                ("key", "Main light", 0, 200, 100, "Brightness of the main light and its highlight"),
+                ("gloss", "Highlight sharpness", 3, 250, 1, "Low = broad soft highlights, high = small crisp ones"),
+                ("rim", "Back light", 0, 200, 100, "Second light from the opposite side, picks out edges"),
+                ("env", "Surroundings", 0, 200, 100, "How much of the bright-above, dark-below room the metal reflects"),
+                ("ambient", "Fill", 0, 100, 100, "Even light everywhere, lifts the shadows"),
+                ("exposure", "Exposure", 30, 200, 100, "Overall brightness"),
+                ("stripes", "Stripes", 4, 40, 1, "Number of reflection stripes")):
+            s = QSlider(Qt.Horizontal)
+            s.setRange(lo, hi)
+            s.setToolTip(tip)
+            val = QLabel()
+            val.setMinimumWidth(34)
+            val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            row = QHBoxLayout()
+            row.addWidget(s, 1)
+            row.addWidget(val)
+            s.valueChanged.connect(lambda v, k=key: self._on_slider(k, v))
+            self.l_sliders[key] = (s, val, scale)
+            f.addRow(label, row)
+        self.l_bg = QComboBox()
+        self.l_bg.addItems(list(BACKGROUNDS))
+        self.l_bg.currentIndexChanged.connect(self._on_light_change)
+        f.addRow("Background", self.l_bg)
+        reset = QPushButton("Back to Studio")
+        reset.clicked.connect(lambda: self._set_preset("Studio"))
+        f.addRow(reset)
+        hint = QLabel("Shift+drag in the 3D view moves the main light. Drag turns the model, "
+                      "Ctrl+drag or middle-drag pans, the wheel zooms.")
+        hint.setWordWrap(True)
+        hint.setObjectName("note")
+        f.addRow(hint)
+        sc = QScrollArea()
+        sc.setWidget(box)
+        sc.setWidgetResizable(True)
+        sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        sc.setFixedWidth(290)
+        return sc
+
+    def _toggle_panel(self, on: bool):
+        self.light_panel.setVisible(on)
+        self.light_btn.setText("Lighting ◂" if on else "Lighting ▸")
+        _qsettings().setValue("preview/light_panel", "true" if on else "false")
+
+    def _sync_light_ui(self):
+        lt = self.lighting
+        ws = [self.l_preset, self.l_mode, self.l_metal, self.l_follow, self.l_bg] + \
+             [s for s, _, _ in self.l_sliders.values()]
+        for w in ws:
+            w.blockSignals(True)
+        self.l_preset.setCurrentText(lt.preset if lt.preset in [self.l_preset.itemText(i)
+                                                               for i in range(self.l_preset.count())] else "Custom")
+        self.l_mode.setCurrentIndex(max(0, self.l_mode.findData(lt.mode)))
+        self.l_metal.setCurrentText(lt.metal)
+        self.l_follow.setChecked(lt.follow_camera)
+        self.l_bg.setCurrentText(lt.background)
+        for key, (s, val, scale) in self.l_sliders.items():
+            s.setValue(int(round(getattr(lt, key) * scale)))
+            val.setText(self._fmt(key, getattr(lt, key)))
+        for w in ws:
+            w.blockSignals(False)
+        stripes = lt.mode == "zebra"
+        for key, (s, _, _) in self.l_sliders.items():
+            s.setEnabled(stripes if key == "stripes" else not stripes or key in ("key_az", "key_el", "exposure"))
+        self.l_metal.setEnabled(lt.mode != "zebra")
+
+    @staticmethod
+    def _fmt(key, v):
+        if key in ("key_az", "key_el"):
+            return f"{v:.0f}°"
+        if key in ("gloss", "stripes"):
+            return f"{v:.0f}"
+        return f"{v * 100:.0f}%"
+
+    def _on_slider(self, key, v):
+        s, val, scale = self.l_sliders[key]
+        x = v / scale
+        setattr(self.lighting, key, int(x) if key == "stripes" else float(x))
+        val.setText(self._fmt(key, getattr(self.lighting, key)))
+        self.lighting.preset = "Custom"
+        self.l_preset.blockSignals(True)
+        self.l_preset.setCurrentText("Custom")
+        self.l_preset.blockSignals(False)
+        self._lighting_changed()
+
+    def _on_light_change(self, *_):
+        lt = self.lighting
+        new_mode = self.l_mode.currentData()
+        if new_mode != lt.mode:
+            lt.preset = "Custom"
+        lt.mode = new_mode
+        lt.metal = self.l_metal.currentText()
+        lt.follow_camera = self.l_follow.isChecked()
+        lt.background = self.l_bg.currentText()
+        self._sync_light_ui()
+        self._apply_background()
+        if self.mesh_item is not None:
+            self.mesh_item.setColor((*lt.colour, 1.0))
+        self._update_info()
+        self._lighting_changed()
+
+    def _on_preset(self, _i):
+        name = self.l_preset.currentText()
+        if name != "Custom":
+            self._set_preset(name)
+
+    def _set_preset(self, name):
+        self.lighting.apply_preset(name)
+        self._sync_light_ui()
+        self._lighting_changed()
+
+    def drag_light(self, dx, dy):
+        lt = self.lighting
+        lt.key_az = (lt.key_az + dx * 0.5 + 180.0) % 360.0 - 180.0
+        lt.key_el = float(min(90.0, max(-80.0, lt.key_el - dy * 0.5)))
+        lt.preset = "Custom" if lt.mode != "zebra" else lt.preset
+        self._sync_light_ui()
+        self._lighting_changed()
+
+    def _lighting_changed(self):
+        import json
+        _qsettings().setValue("preview/lighting", json.dumps(self.lighting.to_dict()))
+        if self.gl is not None:
+            self.gl.update()
+
+    def _apply_background(self):
+        from .lighting import BACKGROUNDS
+        if self.gl is None:
+            return
+        name = self.lighting.background
+        self.gl.setBackgroundColor(P.C["glass"] if name == "Dark" else BACKGROUNDS[name])
+        if self.grid is not None:
+            self.grid.setColor((0, 0, 0, 90) if name == "White" else (255, 255, 255, 76))
+
+    # ---- camera
+    def set_camera(self, name):
+        if self.gl is None:
+            return
+        el, az = CAMERA_VIEWS[name]
+        from pyqtgraph import Vector
+        self.gl.setCameraPosition(pos=Vector(0, 0, 0), elevation=el, azimuth=az)
+
+    def fit(self):
+        if self.gl is None:
+            return
+        from pyqtgraph import Vector
+        self.gl.setCameraPosition(pos=Vector(0, 0, 0), distance=getattr(self, "_ext", 20.0) * 2.5)
+
+    def save_image(self):
+        if self.gl is None or self.mesh_item is None:
+            QMessageBox.information(self, "Save image", "Build the model first.")
+            return
+        p, _ = QFileDialog.getSaveFileName(self, "Save image", "model.png", "PNG image (*.png)")
+        if p:
+            if not p.lower().endswith(".png"):
+                p += ".png"
+            self.gl.grabFramebuffer().save(p)
+            self.window().statusBar().showMessage(f"Saved {p}", 6000)
+
+    # ---- content
     def show_issues(self, issues):
         self.issues.clear()
         icons = {"error": "■ ОШИБКА ·", "warning": "▲ ВНИМАНИЕ ·", "info": "· "}
@@ -691,8 +1075,16 @@ class Preview3D(QWidget):
             item.setForeground(QColor(P.C["go"]))
             self.issues.addItem(item)
 
-    def show_mesh(self, verts: np.ndarray, faces: np.ndarray, size_text: str):
-        self.info.setText(size_text)
+    def _update_info(self):
+        text = self._size_text
+        if self._volume is not None:
+            from .lighting import weight_grams
+            text += f"\nWeight in {self.lighting.metal}: about {weight_grams(self._volume, self.lighting.metal):.2f} g"
+        self.info.setText(text)
+
+    def show_mesh(self, verts: np.ndarray, faces: np.ndarray, size_text: str, volume: float | None = None):
+        self._size_text, self._volume = size_text, volume
+        self._update_info()
         if self.gl is None:
             return
         gl = self._gl_mod
@@ -704,9 +1096,10 @@ class Preview3D(QWidget):
         md = gl.MeshData(vertexes=(cv - c).astype(np.float32), faces=cf)
         md._vertexNormals = cn.astype(np.float32)     # smooth shading, creases kept sharp
         self.mesh_item = gl.GLMeshItem(meshdata=md, smooth=True, shader=_metal_shader(),
-                                       color=(0.95, 0.66, 0.23, 1.0), drawEdges=False)
+                                       color=(*self.lighting.colour, 1.0), drawEdges=False)
         self.gl.addItem(self.mesh_item)
         ext = float(np.ptp(verts, axis=0).max())
+        self._ext = ext
         if self.grid is not None:
             self.gl.removeItem(self.grid)
         self.grid = gl.GLGridItem()
@@ -714,7 +1107,9 @@ class Preview3D(QWidget):
         step = max(1.0, round(ext / 10))
         self.grid.setSpacing(step, step)
         self.grid.translate(0, 0, -float(np.ptp(verts[:, 2])) / 2 - 0.01)
+        self.grid.setVisible(self.grid_cb.isChecked())
         self.gl.addItem(self.grid)
+        self._apply_background()
         self.gl.setCameraPosition(distance=ext * 2.5)
 
 
@@ -722,11 +1117,13 @@ _METAL = None
 
 
 def _metal_shader():
-    """Polished-metal look for the 3D preview: soft studio reflections and highlights, so the
-    surface quality (smooth or lumpy) shows the way it will on a polished piece."""
+    """The preview's shader: polished metal (soft studio reflections and highlights, so the
+    surface quality shows the way it will on a polished piece), reflection stripes, or matte clay.
+    Its controls come in the u_p array, see Lighting.uniforms."""
     global _METAL
     if _METAL is None:
         from pyqtgraph.opengl import shaders as S
+        from .lighting import Lighting
         _METAL = S.ShaderProgram("sketchcad_metal", [
             S.VertexShader("""
                 uniform mat4 u_mvp;
@@ -746,22 +1143,42 @@ def _metal_shader():
                 #ifdef GL_ES
                 precision mediump float;
                 #endif
+                uniform float u_p[17];
                 varying vec4 v_color;
                 varying vec3 v_normal;
                 void main() {
                     vec3 n = normalize(v_normal);
                     if (!gl_FrontFacing) n = -n;
+                    vec3 up = vec3(u_p[0], u_p[1], u_p[2]);
+                    vec3 key = vec3(u_p[3], u_p[4], u_p[5]);
+                    vec3 rim = vec3(u_p[6], u_p[7], u_p[8]);
+                    float keyS = u_p[9], gloss = u_p[10], rimS = u_p[11], envS = u_p[12];
+                    float amb = u_p[13], expo = u_p[14], mode = u_p[15], stripes = u_p[16];
                     vec3 r = reflect(vec3(0.0, 0.0, -1.0), n);
-                    float sky = 0.5 + 0.5 * r.y;                       // bright above, dark below
-                    float key = pow(max(dot(r, normalize(vec3(0.5, 0.6, 0.6))), 0.0), 60.0);
-                    float rim = pow(max(dot(r, normalize(vec3(-0.7, 0.2, 0.5))), 0.0), 25.0);
-                    float dif = max(dot(n, normalize(vec3(0.4, 0.6, 0.7))), 0.0);
-                    vec3 c = v_color.rgb * (0.15 + 0.45 * dif + 0.55 * sky * sky)
-                             + vec3(1.0, 0.95, 0.85) * (0.9 * key + 0.35 * rim);
-                    gl_FragColor = vec4(min(c, vec3(1.0)), v_color.a);
+                    vec3 c;
+                    if (mode > 1.5) {                                     // clay
+                        float dif = max(dot(n, key), 0.0);
+                        float hemi = 0.5 + 0.5 * dot(n, up);
+                        float sp = pow(max(dot(r, key), 0.0), 12.0);
+                        c = vec3(0.78, 0.76, 0.72) * (amb + 0.75 * keyS * dif + 0.45 * envS * hemi)
+                            + vec3(0.08 * keyS * sp);
+                    } else if (mode > 0.5) {                              // reflection stripes
+                        float a = acos(clamp(dot(r, up), -1.0, 1.0)) / 3.14159265 * stripes;
+                        float s = smoothstep(0.42, 0.58, abs(fract(a) - 0.5) * 2.0);
+                        float dif = max(dot(n, key), 0.0);
+                        c = mix(vec3(0.06), vec3(0.96), s) * (0.75 + 0.25 * dif);
+                    } else {                                              // polished metal
+                        float sky = 0.5 + 0.5 * dot(r, up);               // bright above, dark below
+                        float k = pow(max(dot(r, key), 0.0), gloss);
+                        float rm = pow(max(dot(r, rim), 0.0), max(2.0, gloss * 0.4));
+                        float dif = max(dot(n, key), 0.0);
+                        c = v_color.rgb * (amb + 0.5 * keyS * dif + envS * sky * sky)
+                            + vec3(1.0, 0.95, 0.85) * (keyS * k + rimS * rm);
+                    }
+                    gl_FragColor = vec4(min(c * expo, vec3(1.0)), v_color.a);
                 }
             """),
-        ])
+        ], uniforms={"u_p": Lighting().uniforms()})
     return _METAL
 
 
@@ -861,6 +1278,9 @@ class MainWindow(QMainWindow):
         self.outline_timer.timeout.connect(self.refresh_outline)
         self.statusBar().showMessage("Add your drawings to start: File ▸ Add images.")
         self.canvas.project = self.project
+        self._snap_timer = QTimer(self, singleShot=True, interval=350)
+        self._snap_timer.timeout.connect(self._record)
+        self._reset_history()
         self._refresh_tree()
         if project_path:
             self.open_project(project_path)
@@ -891,11 +1311,20 @@ class MainWindow(QMainWindow):
             return a
 
         fm = self.menuBar().addMenu("&File")
-        for a in (act("Add images…", self.add_images, "Ctrl+I"), act("Open project…", self.open_dialog, "Ctrl+O"),
-                  act("Save project", self.save, "Ctrl+S"), act("Save project as…", self.save_as, "Ctrl+Shift+S")):
+        for a in (act("Add images…", self.add_images, "Ctrl+I"), act("Open project…", self.open_dialog, "Ctrl+O")):
+            fm.addAction(a)
+        self.recent_menu = fm.addMenu("Open recent")
+        self.recent_menu.aboutToShow.connect(self._fill_recent)
+        for a in (act("Save project", self.save, "Ctrl+S"), act("Save project as…", self.save_as, "Ctrl+Shift+S")):
             fm.addAction(a)
         fm.addSeparator()
         fm.addAction(act("Quit", self.close, "Ctrl+Q"))
+        em = self.menuBar().addMenu("&Edit")
+        self.undo_action = act("Undo", self.undo, "Ctrl+Z", "Undo the last change to the drawings, dimensions or settings")
+        self.redo_action = act("Redo", self.redo, None, "Redo what Undo took back")
+        self.redo_action.setShortcuts([QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")])
+        em.addAction(self.undo_action)
+        em.addAction(self.redo_action)
         mm = self.menuBar().addMenu("&Model")
         mm.addAction(act("Check drawings", self.check_drawings, "Ctrl+K"))
         mm.addAction(act("Build 3D model", self.build_model))
@@ -909,6 +1338,8 @@ class MainWindow(QMainWindow):
 
         tb.addAction(act("Add images", self.add_images))
         tb.addAction(act("Save", self.save))
+        tb.addAction(self.undo_action)
+        tb.addAction(self.redo_action)
         tb.addSeparator()
         grp = QActionGroup(self)
         self.tool_actions = {}
@@ -1046,6 +1477,12 @@ class MainWindow(QMainWindow):
                                "Raise Smoothing to snap more readily.")
         for cb in (self.f_use, self.f_flip_h, self.f_flip_v, self.f_holes, self.f_follow, self.f_snap):
             cb.toggled.connect(self.on_props)
+        self.f_sym = QComboBox()
+        self.f_sym.addItems(SYMMETRY_MODES)
+        self.f_sym.setToolTip("Make the outline exactly mirror-symmetric. Both halves are averaged, so hand\n"
+                              "wobble on either side cancels out. The mirror line goes through the Origin\n"
+                              "if you marked one, otherwise through the middle of the outline.")
+        self.f_sym.currentIndexChanged.connect(self.on_props)
         self.f_mode = QComboBox()
         self.f_mode.addItems(SECTION_MODES)
         self.f_mode.currentIndexChanged.connect(self.on_props)
@@ -1100,6 +1537,7 @@ class MainWindow(QMainWindow):
         f.addRow(self.f_flip_h)
         f.addRow(self.f_flip_v)
         f.addRow(self.f_holes)
+        f.addRow("Symmetric", self.f_sym)
         f.addRow("Curve fit", self.f_fit)
         f.addRow("Smoothing", self.f_smoothing)
         f.addRow(self.f_snap)
@@ -1424,6 +1862,90 @@ class MainWindow(QMainWindow):
     def _mark_dirty(self):
         self.dirty = True
         self._update_title()
+        self._snap_timer.start()     # changes in quick succession (a spin box held down) undo as one
+
+    # ---- undo / redo: whole-project snapshots (projects are small: paths, numbers and points)
+    def _reset_history(self):
+        import json
+        self._snap_timer.stop()
+        self._history = [json.dumps(self.project.snapshot(), sort_keys=True)]
+        self._hpos = 0
+        self._sync_undo()
+
+    def _record(self):
+        import json
+        s = json.dumps(self.project.snapshot(), sort_keys=True)
+        if s == self._history[self._hpos]:
+            return
+        del self._history[self._hpos + 1:]
+        self._history.append(s)
+        if len(self._history) > 200:
+            del self._history[0]
+        self._hpos = len(self._history) - 1
+        self._sync_undo()
+
+    def _sync_undo(self):
+        if hasattr(self, "undo_action"):
+            self.undo_action.setEnabled(self._hpos > 0)
+            self.redo_action.setEnabled(self._hpos < len(self._history) - 1)
+
+    def undo(self):
+        if self._snap_timer.isActive():
+            self._snap_timer.stop()
+            self._record()
+        if self._hpos > 0:
+            self._hpos -= 1
+            self._restore(self._history[self._hpos])
+            self.statusBar().showMessage("Undone.", 2500)
+
+    def redo(self):
+        if self._snap_timer.isActive():
+            self._snap_timer.stop()
+            self._record()
+        if self._hpos < len(self._history) - 1:
+            self._hpos += 1
+            self._restore(self._history[self._hpos])
+            self.statusBar().showMessage("Redone.", 2500)
+
+    def _restore(self, snap: str):
+        import json
+        self.project = Project.from_json(json.loads(snap), path=self.project.path)
+        self.canvas.project = self.project
+        self.canvas.active_relief = None
+        if self.project.view_by_id(self._cur_view) is None:
+            self._cur_view = None
+        if not any(st.id == self._cur_step for st in self.project.steps):
+            self._cur_step = self.project.steps[0].id
+        self.canvas.keep_zoom = True
+        self.dirty = True
+        self._update_title()
+        self._sync_undo()
+        on_3d = self.tabs.currentWidget() is self.preview
+        sel = self.canvas.selected_dim
+        self._refresh_tree()
+        if self.current is not None and 0 <= sel < len(self.current.dimensions):
+            self.canvas.selected_dim = sel
+            self.canvas.redraw_overlays()
+        if on_3d:
+            self.tabs.setCurrentWidget(self.preview)
+
+    # ---- recent projects
+    def _recent(self) -> list[str]:
+        r = _qsettings().value("recent", []) or []
+        return [r] if isinstance(r, str) else list(r)
+
+    def _add_recent(self, path: str):
+        path = os.path.abspath(path)
+        r = [p for p in self._recent() if p != path]
+        _qsettings().setValue("recent", [path] + r[:9])
+
+    def _fill_recent(self):
+        self.recent_menu.clear()
+        paths = [p for p in self._recent() if os.path.exists(p)]
+        for p in paths:
+            self.recent_menu.addAction(os.path.basename(p), lambda p=p: self.open_project(p)).setToolTip(p)
+        if not paths:
+            self.recent_menu.addAction("(none yet)").setEnabled(False)
 
     def _update_title(self):
         name = os.path.basename(self.project.path) if self.project.path else "untitled"
@@ -1629,6 +2151,8 @@ class MainWindow(QMainWindow):
         self._step_status.clear()
         self._cur_view = self.project.views[0].id if self.project.views else None
         self._cur_step = self.project.steps[0].id
+        self._reset_history()
+        self._add_recent(path)
         self._refresh_tree()
         self._update_title()
 
@@ -1636,6 +2160,7 @@ class MainWindow(QMainWindow):
         if not self.project.path:
             return self.save_as()
         self.project.save(self.project.path)
+        self._add_recent(self.project.path)
         self.dirty = False
         self._update_title()
         self.statusBar().showMessage(f"Saved {self.project.path}", 4000)
@@ -1668,7 +2193,7 @@ class MainWindow(QMainWindow):
             return
         widgets = (self.f_name, self.f_kind, self.f_plane, self.f_use, self.f_flip_h, self.f_flip_v,
                    self.f_holes, self.f_thresh, self.f_gaps, self.f_mode, self.f_station, self.f_follow,
-                   self.f_fit, self.f_smoothing, self.f_corner, self.f_step, self.f_snap)
+                   self.f_fit, self.f_smoothing, self.f_corner, self.f_step, self.f_snap, self.f_sym)
         for wd in widgets:
             wd.blockSignals(True)
         self.f_step.clear()
@@ -1685,6 +2210,7 @@ class MainWindow(QMainWindow):
         self.f_flip_v.setChecked(v.flip_v)
         self.f_holes.setChecked(v.holes)
         self.f_snap.setChecked(v.snap)
+        self.f_sym.setCurrentText(v.symmetry if v.symmetry in SYMMETRY_MODES else "none")
         self.f_mode.setCurrentText(v.section_mode)
         self.f_station.setValue(v.station)
         self.f_follow.setChecked(v.follow_path)
@@ -1728,6 +2254,7 @@ class MainWindow(QMainWindow):
         v.flip_v = self.f_flip_v.isChecked()
         v.holes = self.f_holes.isChecked()
         v.snap = self.f_snap.isChecked()
+        v.symmetry = self.f_sym.currentText()
         v.smooth = True
         v.fit = self.f_fit.currentText()
         v.smoothing = self.f_smoothing.value()
@@ -1849,6 +2376,13 @@ class MainWindow(QMainWindow):
         elif tool == "relief":
             self._show_relief()
             self._mark_dirty()
+        elif tool == "edited":          # a marker's point was dragged
+            self._mark_dirty()
+            self._refresh_dims()
+            it = self.tree.currentItem()
+            if it:
+                it.setText(0, self._view_text(v))
+            self.outline_timer.start()
 
     def _link_child(self, parent: View, tool: str, marker):
         want = "section" if tool == "section_line" else "detail"
@@ -1996,7 +2530,7 @@ class MainWindow(QMainWindow):
             text += f"  ·  {len(steps)} step(s), {reused} reused unchanged"
         if relief_mesh is None:
             verts, faces = mesh(shape, *preview_tolerance(shape))
-        self.preview.show_mesh(verts, faces, text)
+        self.preview.show_mesh(verts, faces, text, vol)
         self.tabs.setCurrentWidget(self.preview)
         self.statusBar().showMessage(text)
 

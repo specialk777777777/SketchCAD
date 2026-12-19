@@ -76,6 +76,10 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
      (`corners` keeps deliberate corners and straight runs, `smooth` makes one flowing curve,
      `lines` follows the pixels with straight segments), **Smoothing** (how much pen wobble to
      iron out) and **Corner angle** (how sharp a turn must be to stay a corner).
+   - **Symmetric**: `left-right`, `top-bottom` or `both` makes the outline exactly
+     mirror-symmetric. Both halves are averaged, so wobble on either side cancels out instead of
+     one side simply being copied. The mirror line goes through the drawing's **Origin** if you
+     marked one, otherwise through the middle of the outline.
    - **Snap to clean shapes** (on by default): a nearly straight run becomes an exact line, one
      within a few degrees of level or upright becomes exactly level or upright, and a nearly
      round outline becomes an exact circle or ellipse. Turn it off for a view whose lines are
@@ -113,6 +117,12 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
 7. **Build 3D model**, look at the **3D model** tab, then **Export STL** / **Export STEP**.
 8. In a dimension, **Ring size** turns a US, UK or EU ring size into the inner diameter.
 9. **Save** keeps everything (images are referenced by path) in a `.json` project file.
+   **File ▸ Open recent** lists the last ten projects.
+10. **Undo / Redo** (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y) cover every change to drawings, dimensions,
+    markers, steps and settings. A burst of changes (holding a spin box arrow) undoes as one.
+11. **Adjust markers by dragging**: with **Pan / zoom** selected, every marker shows small amber
+    handles: dimension ends, the origin, the revolve axis, section lines, detail circles (centre
+    and edge) and the crop corners. Drag one to move it; the outline and dimensions follow.
 
 ### Depth maps: filigree, engraving and texture
 
@@ -187,11 +197,34 @@ If you drew a view mirrored (e.g. a left side view), tick **Mirror left/right**.
 - Where views share a face exactly (very common: two views giving the same width), the CAD
   kernel's boolean is retried with a tiny tolerance until the solid comes out valid.
 
+### The 3D view: lighting, metal and weight
+
+![The 3D view with its lighting panel; below: reflection stripes, Dark field, Platinum under Soft box](docs/preview_lighting.png)
+
+- **Front / Side / Top / 3/4** point the camera along the drawing directions, **Fit** zooms to
+  the whole model, **Save image…** saves the view as a PNG. Drag turns the model, Ctrl+drag or
+  middle-drag pans, the wheel zooms.
+- **Lighting ▸** opens the lighting panel (it remembers its settings between sessions):
+  - **Preset**: Studio, Soft box (broad soft highlights), Bench lamp (strong overhead), Dark
+    field (dramatic edge light), Zebra stripes and Clay. Moving any control makes it Custom.
+  - **Look**: *Polished metal*; *Reflection stripes*, which bend smoothly across a fair surface
+    and kink or wobble at lumps, flat spots and creases (the check car designers use); or
+    *Clay*, matte, to judge the form without reflections.
+  - **Metal**: yellow, rose and white gold in 9k to 22k, platinum, palladium, silver, brass,
+    bronze, titanium. Sets the colour, and the **weight** under the view is worked out for it
+    (volume × typical density; real alloys vary by a few percent).
+  - **Lights turn with the view**: on, the lights stay put on screen while you turn the model.
+    Off, they stay over the model like a bench lamp, so turning the model sweeps the
+    reflections across it, the way you'd turn a piece in your hand.
+  - **Light direction / height**, or **Shift+drag** in the 3D view to move the main light
+    directly. **Main light**, **Highlight sharpness**, **Back light**, **Surroundings** (the
+    bright-above, dark-below room the metal reflects), **Fill**, **Exposure**, **Stripes**,
+    **Background** (dark, grey, white).
+
 ### Surface quality: preview and export
 
-- The **3D model** tab shades the model smoothly, like polished metal, with sharp edges kept
-  crisp, and tessellates it finely for its size, so what you see is the surface itself rather
-  than its triangles.
+- The **3D model** tab shades the model smoothly, with sharp edges kept crisp, and tessellates
+  it finely for its size, so what you see is the surface itself rather than its triangles.
 - **STEP** holds the exact surfaces (planes, cylinders, NURBS), with no triangles at all: use it
   for MatrixGold, Rhino, Fusion and the like, or for any further CAD work.
 - **STL** is cut into triangles within the **STL accuracy** in Model settings (0.01 mm by
@@ -222,7 +255,6 @@ python examples/make_ring_example.py examples/ring   # generate the demo drawing
 - Depth maps are projected straight along one view direction, so on steep sides (a ring
   band's flanks seen from the top) the pattern stretches. Wrapping a map around a band isn't
   built yet.
-- No undo yet; delete and redraw a dimension instead.
 
 ## Development
 

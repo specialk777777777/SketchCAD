@@ -304,3 +304,50 @@ def test_shaded_mesh_keeps_creases():
     side = np.abs(cn[:, 2]) < 0.5
     r = cv[side, :2] / np.linalg.norm(cv[side, :2], axis=1, keepdims=True)
     assert np.allclose((cn[side, :2] * r).sum(1), 1.0, atol=0.02)   # smooth: normal = radial
+
+
+def test_symmetrize_averages_both_halves():
+    from sketchcad.silhouette import symmetrize
+    h, w = 200, 300
+    m = np.zeros((h, w), np.uint8)
+    # a shape whose right half bulges 6 px further than its left: mirror line at x = 150
+    cv2.ellipse(m, (150, 100), (60, 40), 0, 90, 270, 255, -1)     # left half, 60 wide
+    cv2.ellipse(m, (150, 100), (66, 40), 0, -90, 90, 255, -1)     # right half, 66 wide
+    s = symmetrize(m, "left-right", (150.0, 100.0))
+    xs = np.nonzero(s[100])[0]
+    assert abs((150 - xs.min()) - (xs.max() - 150)) <= 1            # symmetric now
+    assert 61 <= 150 - xs.min() <= 65                               # halfway, not a copy of one side
+    assert np.array_equal(symmetrize(m, "none"), m)
+    both = symmetrize(m, "both")
+    assert np.array_equal(both, both[::-1, :]) or np.abs(both.astype(int) - both[::-1, :]).sum() < 255 * 300
+
+
+def test_lighting_uniforms_and_weight():
+    from sketchcad.lighting import METALS, PRESETS, Lighting, weight_grams
+    lt = Lighting()
+    u = lt.uniforms(np.eye(3))
+    assert len(u) == 17 and all(math.isfinite(x) for x in u)
+    assert np.allclose(u[0:3], [0, 1, 0])                 # follows the camera: up is screen up
+    lt.follow_camera = False
+    lt.key_az, lt.key_el = 0.0, 90.0
+    u = lt.uniforms(np.eye(3))
+    assert np.allclose(u[0:3], [0, 0, 1]) and np.allclose(u[3:6], [0, 0, 1], atol=1e-9)   # lamp overhead
+    for name in PRESETS:
+        lt.apply_preset(name)
+        assert lt.preset == name
+    rt = Lighting.from_dict({**lt.to_dict(), "metal": "unobtainium", "junk": 1})
+    assert rt.metal in METALS
+    assert weight_grams(1000.0, "18k yellow gold") == pytest.approx(15.5)
+
+
+def test_project_snapshot_roundtrip(tmp_path):
+    p = Project()
+    v = View(str(tmp_path / "front.png"), "front", "F", symmetry="left-right")
+    v.dimensions.append(Dimension(1, 2, 3, 4, 5.0, "h"))
+    p.views.append(v)
+    p.path = str(tmp_path / "x.json")
+    snap = p.snapshot()
+    assert p.path == str(tmp_path / "x.json")             # snapshot leaves the path alone
+    q = Project.from_json(snap, path=p.path)
+    assert q.views[0].image_path == v.image_path and q.views[0].symmetry == "left-right"
+    assert q.views[0].dimensions[0].value == 5.0 and q.path == p.path
