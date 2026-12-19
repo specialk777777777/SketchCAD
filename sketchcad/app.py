@@ -699,8 +699,11 @@ class Preview3D(QWidget):
         if self.mesh_item is not None:
             self.gl.removeItem(self.mesh_item)
         c = (verts.min(0) + verts.max(0)) / 2
-        md = gl.MeshData(vertexes=verts - c, faces=faces)
-        self.mesh_item = gl.GLMeshItem(meshdata=md, smooth=False, shader="shaded",
+        from .meshutil import shaded
+        cv, cf, cn = shaded(verts, faces)
+        md = gl.MeshData(vertexes=(cv - c).astype(np.float32), faces=cf)
+        md._vertexNormals = cn.astype(np.float32)     # smooth shading, creases kept sharp
+        self.mesh_item = gl.GLMeshItem(meshdata=md, smooth=True, shader=_metal_shader(),
                                        color=(0.95, 0.66, 0.23, 1.0), drawEdges=False)
         self.gl.addItem(self.mesh_item)
         ext = float(np.ptp(verts, axis=0).max())
@@ -713,6 +716,53 @@ class Preview3D(QWidget):
         self.grid.translate(0, 0, -float(np.ptp(verts[:, 2])) / 2 - 0.01)
         self.gl.addItem(self.grid)
         self.gl.setCameraPosition(distance=ext * 2.5)
+
+
+_METAL = None
+
+
+def _metal_shader():
+    """Polished-metal look for the 3D preview: soft studio reflections and highlights, so the
+    surface quality (smooth or lumpy) shows the way it will on a polished piece."""
+    global _METAL
+    if _METAL is None:
+        from pyqtgraph.opengl import shaders as S
+        _METAL = S.ShaderProgram("sketchcad_metal", [
+            S.VertexShader("""
+                uniform mat4 u_mvp;
+                uniform mat3 u_normal;
+                attribute vec4 a_position;
+                attribute vec3 a_normal;
+                attribute vec4 a_color;
+                varying vec4 v_color;
+                varying vec3 v_normal;
+                void main() {
+                    v_normal = normalize(u_normal * a_normal);
+                    v_color = a_color;
+                    gl_Position = u_mvp * a_position;
+                }
+            """),
+            S.FragmentShader("""
+                #ifdef GL_ES
+                precision mediump float;
+                #endif
+                varying vec4 v_color;
+                varying vec3 v_normal;
+                void main() {
+                    vec3 n = normalize(v_normal);
+                    if (!gl_FrontFacing) n = -n;
+                    vec3 r = reflect(vec3(0.0, 0.0, -1.0), n);
+                    float sky = 0.5 + 0.5 * r.y;                       // bright above, dark below
+                    float key = pow(max(dot(r, normalize(vec3(0.5, 0.6, 0.6))), 0.0), 60.0);
+                    float rim = pow(max(dot(r, normalize(vec3(-0.7, 0.2, 0.5))), 0.0), 25.0);
+                    float dif = max(dot(n, normalize(vec3(0.4, 0.6, 0.7))), 0.0);
+                    vec3 c = v_color.rgb * (0.15 + 0.45 * dif + 0.55 * sky * sky)
+                             + vec3(1.0, 0.95, 0.85) * (0.9 * key + 0.35 * rim);
+                    gl_FragColor = vec4(min(c, vec3(1.0)), v_color.a);
+                }
+            """),
+        ])
+    return _METAL
 
 
 # ----------------------------------------------------------------------------- background build
@@ -990,7 +1040,11 @@ class MainWindow(QMainWindow):
         self.f_holes = QCheckBox("Inner closed shapes are holes")
         self.f_follow = QCheckBox("Follow the front view's inner outline")
         self.f_follow.setToolTip("Around-axis lofts: put each profile's inner edge on the finger hole you drew")
-        for cb in (self.f_use, self.f_flip_h, self.f_flip_v, self.f_holes, self.f_follow):
+        self.f_snap = QCheckBox("Snap to clean shapes (lines, circles, ellipses)")
+        self.f_snap.setToolTip("Nearly straight runs become exact lines and nearly round outlines exact\n"
+                               "circles or ellipses, so pen tremor doesn't end up in the surface.\n"
+                               "Raise Smoothing to snap more readily.")
+        for cb in (self.f_use, self.f_flip_h, self.f_flip_v, self.f_holes, self.f_follow, self.f_snap):
             cb.toggled.connect(self.on_props)
         self.f_mode = QComboBox()
         self.f_mode.addItems(SECTION_MODES)
@@ -1048,6 +1102,7 @@ class MainWindow(QMainWindow):
         f.addRow(self.f_holes)
         f.addRow("Curve fit", self.f_fit)
         f.addRow("Smoothing", self.f_smoothing)
+        f.addRow(self.f_snap)
         f.addRow("Corner angle", self.f_corner)
         f.addRow("Ink threshold", self.f_thresh)
         f.addRow("Close gaps", self.f_gaps)
@@ -1613,7 +1668,7 @@ class MainWindow(QMainWindow):
             return
         widgets = (self.f_name, self.f_kind, self.f_plane, self.f_use, self.f_flip_h, self.f_flip_v,
                    self.f_holes, self.f_thresh, self.f_gaps, self.f_mode, self.f_station, self.f_follow,
-                   self.f_fit, self.f_smoothing, self.f_corner, self.f_step)
+                   self.f_fit, self.f_smoothing, self.f_corner, self.f_step, self.f_snap)
         for wd in widgets:
             wd.blockSignals(True)
         self.f_step.clear()
@@ -1629,6 +1684,7 @@ class MainWindow(QMainWindow):
         self.f_flip_h.setChecked(v.flip_h)
         self.f_flip_v.setChecked(v.flip_v)
         self.f_holes.setChecked(v.holes)
+        self.f_snap.setChecked(v.snap)
         self.f_mode.setCurrentText(v.section_mode)
         self.f_station.setValue(v.station)
         self.f_follow.setChecked(v.follow_path)
@@ -1671,6 +1727,7 @@ class MainWindow(QMainWindow):
         v.flip_h = self.f_flip_h.isChecked()
         v.flip_v = self.f_flip_v.isChecked()
         v.holes = self.f_holes.isChecked()
+        v.snap = self.f_snap.isChecked()
         v.smooth = True
         v.fit = self.f_fit.currentText()
         v.smoothing = self.f_smoothing.value()
@@ -1723,7 +1780,8 @@ class MainWindow(QMainWindow):
                 mode = v.fit if v.smooth else "lines"
                 for o in ols:
                     for poly in [o.outer] + o.holes:
-                        fitted.append(fit_outline(poly, mode, v.smoothing, v.corner_angle, scale=scale))
+                        fitted.append(fit_outline(poly, mode, v.smoothing, v.corner_angle, scale=scale,
+                                                  snap=v.snap))
             self.canvas.set_fit(fitted)
             self.statusBar().showMessage(
                 f"{v.name or v.kind}: {n} closed shape(s) found." if n else
@@ -1919,7 +1977,7 @@ class MainWindow(QMainWindow):
             errs = "\n\n".join(i.message for i in issues if i.level == "error")
             QMessageBox.warning(self, "Couldn't build the model", errs or "Unknown error")
             return
-        from .geometry import bbox, mesh, volume
+        from .geometry import bbox, mesh, preview_tolerance, volume
         self.shape = shape
         self.relief_mesh = relief_mesh
         if relief_mesh is not None:
@@ -1937,7 +1995,7 @@ class MainWindow(QMainWindow):
             reused = sum(r.cached for r in steps)
             text += f"  ·  {len(steps)} step(s), {reused} reused unchanged"
         if relief_mesh is None:
-            verts, faces = mesh(shape)
+            verts, faces = mesh(shape, *preview_tolerance(shape))
         self.preview.show_mesh(verts, faces, text)
         self.tabs.setCurrentWidget(self.preview)
         self.statusBar().showMessage(text)

@@ -53,6 +53,10 @@ class PreparedView:
     center: tuple[float, float] = (0.0, 0.0)          # mm subtracted to centre the outline
     station: float = 0.0                              # loft station (from the view or its marker)
     station_from_marker: bool = False
+    # Where dimension end points sit, in centred mm: u (horizontal) and v (vertical) positions.
+    dim_u: list[float] = field(default_factory=list)
+    dim_v: list[float] = field(default_factory=list)
+    diameters: list[float] = field(default_factory=list)
 
     @property
     def frame(self):
@@ -376,6 +380,11 @@ def prepare(project: Project, views: list[View] | None = None) -> list[PreparedV
                 cu = float(pv.umap(ap[0]))
             pv.revolve_axis = (kind, 0.0)
         pv.center = (cu, cv_)
+        hs, vs, _, _ = _dim_intervals(pv.view, pv.shape_px, project)
+        pv.dim_u = sorted({float(pv.umap(x)) - cu for a, b, _ in hs for x in (a, b)})
+        pv.dim_v = sorted({float(pv.vmap(y)) - cv_ for a, b, _ in vs for y in (a, b)})
+        pv.diameters = [d.value if d.orient == "d" else 2 * d.value
+                        for d in _dims_with_details(project, pv.view) if d.orient in ("d", "r") and d.value > 0]
         pv.outlines_mm = [(o - [cu, cv_], [h - [cu, cv_] for h in hs]) for o, hs in mapped]
     return preps
 
@@ -437,23 +446,145 @@ def _v3(p2, right, up) -> cq.Vector:
     return cq.Vector(*(p2[0] * right + p2[1] * up))
 
 
+def bspline_edge(bs, right, up) -> cq.Edge:
+    """An exact OpenCASCADE B-spline edge from a fitted curve (poles in the view plane)."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.Geom import Geom_BSplineCurve
+    from OCP.gp import gp_Pnt
+    from OCP.TColgp import TColgp_Array1OfPnt
+    from OCP.TColStd import TColStd_Array1OfInteger, TColStd_Array1OfReal
+    poles = TColgp_Array1OfPnt(1, len(bs.poles))
+    for i, p in enumerate(bs.poles):
+        poles.SetValue(i + 1, gp_Pnt(*_v3(p, right, up).toTuple()))
+    knots = TColStd_Array1OfReal(1, len(bs.knots))
+    mults = TColStd_Array1OfInteger(1, len(bs.mults))
+    for i, (k, m) in enumerate(zip(bs.knots, bs.mults)):
+        knots.SetValue(i + 1, float(k))
+        mults.SetValue(i + 1, int(m))
+    curve = Geom_BSplineCurve(poles, knots, mults, bs.degree, bs.periodic)
+    return cq.Edge(BRepBuilderAPI_MakeEdge(curve).Edge())
+
+
+def ellipse_edge(e, right, up) -> cq.Edge:
+    """Exact circle or ellipse edge in the view plane, from (cx, cy, a, b, angle)."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Elips, gp_Pnt
+    cx, cy, a, b, phi = e
+    right, up = np.asarray(right, float), np.asarray(up, float)
+    nrm = np.cross(right, up)
+    xdir = math.cos(phi) * right + math.sin(phi) * up
+    ax = gp_Ax2(gp_Pnt(*(cx * right + cy * up)), gp_Dir(*nrm), gp_Dir(*xdir))
+    geom = gp_Circ(ax, a) if abs(a - b) < 1e-12 else gp_Elips(ax, a, b)
+    return cq.Edge(BRepBuilderAPI_MakeEdge(geom).Edge())
+
+
 def segments_wire(segs: list[Segment], right, up) -> cq.Wire:
     edges = []
     for s in segs:
-        vecs = [_v3(p, right, up) for p in s.pts]
         if s.kind == "loop":
-            return cq.Wire.assembleEdges([cq.Edge.makeSpline(vecs, periodic=True)])
+            if s.ellipse is not None:
+                return cq.Wire.assembleEdges([ellipse_edge(s.ellipse, right, up)])
+            if s.bs is not None:
+                return cq.Wire.assembleEdges([bspline_edge(s.bs, right, up)])
+            return cq.Wire.assembleEdges([cq.Edge.makeSpline([_v3(p, right, up) for p in s.pts], periodic=True)])
+        vecs = [_v3(p, right, up) for p in s.pts]
         if s.kind == "line":
             if (vecs[0] - vecs[1]).Length > 1e-7:
                 edges.append(cq.Edge.makeLine(vecs[0], vecs[1]))
+        elif s.bs is not None:
+            edges.append(bspline_edge(s.bs, right, up))
         else:
             edges.append(cq.Edge.makeSpline(vecs))
     return cq.Wire.assembleEdges(edges)
 
 
-def _outline_wire(pts2d: np.ndarray, view: View, right, up, px_mm: float = 0.0) -> cq.Wire:
+def _outline_wire(pts2d: np.ndarray, view: View, right, up, px_mm: float = 0.0,
+                  pv: "PreparedView | None" = None) -> cq.Wire:
     mode = view.fit if view.smooth else "lines"
-    return segments_wire(fit_outline(pts2d, mode, view.smoothing, view.corner_angle, px_mm=px_mm), right, up)
+    segs = fit_outline(pts2d, mode, view.smoothing, view.corner_angle, px_mm=px_mm, snap=view.snap)
+    if view.snap and pv is not None:
+        snap_to_dimensions(segs, pv, max(3.0 * px_mm, 0.05))
+    return segments_wire(segs, right, up)
+
+
+def snap_to_dimensions(segs: list[Segment], pv: "PreparedView", tol: float) -> None:
+    """Put clean shapes exactly on the dimensions drawn for them (in place).
+
+    The fitted curve runs down the middle of the ink, which can be a few hundredths of a mm
+    from where a dimension's end point was clicked. A snapped circle gets the diameter of a
+    matching Ø/R dimension; a level or upright line within `tol` of a dimension end point is
+    moved onto it, and its neighbours' shared corners move with it."""
+    if len(segs) == 1 and segs[0].ellipse is not None:
+        cx, cy, a, b, phi = segs[0].ellipse
+        if a == b:
+            if pv.diameters:
+                d = min(pv.diameters, key=lambda x: abs(x / 2 - a))
+                if abs(d / 2 - a) <= max(0.03 * a, tol):
+                    a = b = d / 2
+        else:
+            # An ellipse within a few degrees of level/upright is made exactly so, and its
+            # extents land on the dimensions drawn across it.
+            k = round(phi / (math.pi / 2))
+            if abs(phi - k * math.pi / 2) <= math.radians(3.0):
+                ru, rv = (a, b) if k % 2 == 0 else (b, a)
+                phi = 0.0
+                for axis, targets in ((0, pv.dim_u), (1, pv.dim_v)):
+                    c0, r0 = (cx, ru) if axis == 0 else (cy, rv)
+                    lo = min(targets, key=lambda x: abs(x - (c0 - r0)), default=None)
+                    hi = min(targets, key=lambda x: abs(x - (c0 + r0)), default=None)
+                    if lo is not None and abs(lo - (c0 - r0)) <= tol and abs(hi - (c0 + r0)) <= tol and hi > lo:
+                        c0, r0 = (lo + hi) / 2, (hi - lo) / 2
+                    if axis == 0:
+                        cx, ru = c0, r0
+                    else:
+                        cy, rv = c0, r0
+                if ru >= rv:
+                    a, b = ru, rv
+                else:
+                    a, b, phi = rv, ru, math.pi / 2
+        segs[0].ellipse = (cx, cy, a, b, phi)
+        return
+    m = len(segs)
+
+    def move_end(seg: Segment, first: bool, axis: int, val: float):
+        i = 0 if first else -1
+        seg.pts[i, axis] = val
+        if seg.bs is not None:
+            seg.bs.poles[i, axis] = val
+
+    for axis, targets in ((1, pv.dim_v), (0, pv.dim_u)):
+        if not targets:
+            continue
+        other = 1 - axis
+        for j, sg in enumerate(segs):
+            if sg.kind != "line":
+                continue
+            p0, p1 = sg.pts[0], sg.pts[1]
+            # a level line (constant v) for axis 1, an upright one (constant u) for axis 0
+            if abs(p0[axis] - p1[axis]) > 1e-9 or abs(p0[other] - p1[other]) < 1e-9:
+                continue
+            t = min(targets, key=lambda x: abs(x - p0[axis]))
+            if abs(t - p0[axis]) > tol:
+                continue
+            sg.pts[:, axis] = t
+            move_end(segs[j - 1], False, axis, t)
+            move_end(segs[(j + 1) % m], True, axis, t)
+
+
+def _faired(pts2d: np.ndarray, pv: "PreparedView") -> np.ndarray:
+    """A traced outline replaced by points along its fitted (faired) curve, for lofts, which
+    blend profiles point by point."""
+    v = pv.view
+    mode = v.fit if v.smooth else "lines"
+    px = 0.5 * (pv.umap.mean_scale() + pv.vmap.mean_scale())
+    segs = fit_outline(pts2d, mode, v.smoothing, v.corner_angle, px_mm=px, snap=v.snap)
+    out = []
+    for sg in segs:
+        if sg.kind == "loop":
+            return sg.pts
+        p = sg.pts if sg.kind == "spline" else np.linspace(sg.pts[0], sg.pts[1], 8)
+        out.append(p[:-1])
+    return np.vstack(out)
 
 
 def _view_solid(pv: PreparedView, depth: float) -> cq.Shape | None:
@@ -461,8 +592,8 @@ def _view_solid(pv: PreparedView, depth: float) -> cq.Shape | None:
     solids = []
     for outer, holes in pv.outlines_mm:
         px = 0.5 * (pv.umap.mean_scale() + pv.vmap.mean_scale())
-        ow = _outline_wire(outer, pv.view, r, u, px)
-        iws = [_outline_wire(h, pv.view, r, u, px) for h in holes]
+        ow = _outline_wire(outer, pv.view, r, u, px, pv)
+        iws = [_outline_wire(h, pv.view, r, u, px, pv) for h in holes]
         if pv.mode == "revolve":
             kind, _ = pv.revolve_axis
             axis_dir = r if kind == "h" else u
@@ -562,7 +693,7 @@ def _axis_loft(group: list[PreparedView], preps: list[PreparedView], project: Pr
 
     stations, profiles = [], []
     for pv in sorted(group, key=lambda p: p.station % 360):
-        outer = max((o for o, _ in pv.outlines_mm), key=lambda o: abs(signed_area(o)))
+        outer = _faired(max((o for o, _ in pv.outlines_mm), key=lambda o: abs(signed_area(o))), pv)
         if pv.outlines_mm[0][1]:
             warnings.append(f"{pv.label}: holes inside a loft profile are ignored.")
         prof = np.stack([outer[:, 0], np.abs(outer[:, 1])], 1) if pv.revolve_axis[0] == "h" \
@@ -624,7 +755,7 @@ def _linear_loft(group: list[PreparedView], project: Project, warnings: list[str
         raise BuildError("Two loft sections in the same plane have the same station. Give each its own offset (mm).")
     profs = []
     for pv in items:
-        outer = max((o for o, _ in pv.outlines_mm), key=lambda o: abs(signed_area(o)))
+        outer = _faired(max((o for o, _ in pv.outlines_mm), key=lambda o: abs(signed_area(o))), pv)
         profs.append(_canonical_profile(outer))
     if len(items) == 1:
         warnings.append(f"{items[0].label}: a loft needs at least two sections in the same plane; "
@@ -653,11 +784,19 @@ def _contains(pv: PreparedView, shape: cq.Shape, tol: float | None = None) -> bo
     uv = np.stack([verts @ right, verts @ up], 1).astype(np.float32)
     allp = np.concatenate([o for o, _ in pv.outlines_mm])
     if tol is None:
-        # Two drawings of the same edge never agree exactly; differences under 0.5% of the
-        # view's size are drawing noise, not a deliberate trim.
-        tol = max(0.01, 0.005 * float(np.ptp(allp, 0).max()))
+        # Two drawings of the same edge never agree exactly; differences under 1% of the
+        # view's size are drawing noise, not a deliberate trim. (Applied, such a near-miss
+        # leaves a flat sliver on a curved surface, which shows badly on polished metal.)
+        tol = max(0.01, 0.01 * float(np.ptp(allp, 0).max()))
     inside = np.zeros(len(uv), bool)
     for outer, holes in pv.outlines_mm:
+        # Test against the fitted curves (what would actually be extruded), not the raw trace:
+        # a trace's pen tremor pokes out here and there and would make a view look like it
+        # trims, leaving flat slivers where two views nearly agree.
+        try:
+            outer, holes = _faired(outer, pv), [_faired(h, pv) for h in holes]
+        except Exception:
+            pass
         oc = outer.astype(np.float32).reshape(-1, 1, 2)
         d_out = np.array([cv2.pointPolygonTest(oc, (float(x), float(y)), True) for x, y in uv])
         ok = d_out >= -tol
@@ -991,7 +1130,8 @@ def build(project: Project) -> cq.Shape:
     return build_report(project).shape
 
 
-def export(shape: cq.Shape, path: str, tolerance: float = 0.01, relief_mesh=None) -> None:
+def export(shape: cq.Shape, path: str, tolerance: float = 0.01, relief_mesh=None,
+           angular: float = 0.05) -> None:
     """STEP: the B-rep (depth-map relief can't be expressed there). STL: the relief mesh if
     there is one, else a tessellation of the B-rep."""
     lower = path.lower()
@@ -1002,15 +1142,23 @@ def export(shape: cq.Shape, path: str, tolerance: float = 0.01, relief_mesh=None
         cq.exporters.export(cq.Workplane().add(shape), path, exportType="STEP")
     elif lower.endswith(".stl"):
         cq.exporters.export(cq.Workplane().add(shape), path, exportType="STL",
-                            tolerance=tolerance, angularTolerance=0.1)
+                            tolerance=tolerance, angularTolerance=angular)
     else:
         raise ValueError("Export as .stl or .step")
 
 
-def mesh(shape: cq.Shape, tolerance: float = 0.05):
+def mesh(shape: cq.Shape, tolerance: float = 0.05, angular: float = 0.2):
     """Triangles for an on-screen preview: (vertices Nx3, faces Mx3)."""
-    verts, tris = shape.tessellate(tolerance, 0.2)
+    verts, tris = shape.tessellate(tolerance, angular)
     return np.array([v.toTuple() for v in verts]), np.array(tris, dtype=np.int32)
+
+
+def preview_tolerance(shape: cq.Shape) -> tuple[float, float]:
+    """(chord tolerance mm, angular tolerance rad) fine enough that the on-screen model shows
+    its true surface rather than its triangles: about 1/1500 of the model's size, and at most
+    ~4.5 degrees between neighbouring triangles."""
+    x, y, z = bbox(shape)
+    return max(0.001, 0.0007 * math.sqrt(x * x + y * y + z * z)), 0.08
 
 
 def volume(shape: cq.Shape, tolerance: float = 0.01) -> float:

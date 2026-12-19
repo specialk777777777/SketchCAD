@@ -128,10 +128,13 @@ def test_signet_steps_and_cache(tmp_path):
     _MEM_CACHE.clear()
     res = build_report(p)
     x, y, z = bbox(res.shape)
-    assert x == pytest.approx(21.0, abs=0.3)           # band Ø21 (diameter dimensions)
+    assert x == pytest.approx(21.0, abs=0.005)         # band Ø21: snapped circle on its Ø dimension
     assert y == pytest.approx(10.0, abs=0.3)           # signet plate depth
     assert z == pytest.approx(10.5 + 12.5, abs=0.3)    # band bottom to plate top, placed by origins
     assert [s.cached for s in res.steps] == [False, False, False]
+    # Clean drawings make clean surfaces: exact planes and cylinders, no freeform patches.
+    kinds = {f.geomType() for f in res.shape.Faces()}
+    assert kinds <= {"PLANE", "CYLINDER", "EXTRUSION"}, kinds
     full = volume(res.shape)
     # Build only up to the head: no seat cut, so more material.
     head = build_report(p, upto=p.steps[1].id)
@@ -205,10 +208,14 @@ def test_depth_map_relief(tmp_path):
     moved = build_report(p)
     assert all(s.cached for s in moved.steps)
 
+    r.x -= 5
     r.offset, r.height = -0.2, 0.0   # base plane sunk 0.2 mm over the whole footprint
     sunk = build_report(p)
     v2, f2 = sunk.relief_mesh
-    assert np.ptp(v2[:, 2]) == pytest.approx(bbox(sunk.shape)[2] - 0.2, abs=0.03)
+    # (the 12 x 10 plate exactly fills the 12 x 10 map, so judge the top away from its very rim)
+    inner = (np.abs(v2[:, 0]) < 5.5) & (np.abs(v2[:, 1]) < 4.5)
+    zb = v2[:, 2].min()
+    assert v2[inner, 2].max() - zb == pytest.approx(bbox(sunk.shape)[2] - 0.2, abs=0.03)
     # Applied to the finished model: the whole 12 x 10 mm ellipse sinks, the seat's floor too.
     assert mesh_volume(v2, f2) == pytest.approx(base_vol - 0.2 * math.pi * 6 * 5, rel=0.15, abs=3)
     # Applied to its own step instead: the later seat cut removes the sunk floor again, so less
@@ -225,3 +232,75 @@ def test_depth_map_relief(tmp_path):
     r.applied = False                # not applied yet: the build leaves it out
     assert build_report(p).relief_mesh is None
     assert relief_corners(r, (400, 480)).shape == (4, 2)
+
+
+def test_wobbly_circle_snaps_to_an_exact_circle():
+    from sketchcad.curves import fit_outline
+    t = np.linspace(0, 2 * np.pi, 600, endpoint=False)
+    pts = np.stack([4 * np.cos(t), 4 * np.sin(t)], 1) + 0.03 * np.stack([np.sin(3 * t), np.cos(5 * t)], 1)
+    segs = fit_outline(pts, "corners", px_mm=0.04)
+    assert len(segs) == 1 and segs[0].ellipse is not None
+    cx, cy, a, b, _ = segs[0].ellipse
+    assert a == pytest.approx(4.0, abs=0.02) and a == b
+    # and not when it is clearly egg-shaped
+    egg = np.stack([5 * np.cos(t) * (1 + 0.15 * np.cos(t)), 4 * np.sin(t)], 1)
+    segs = fit_outline(egg, "corners", px_mm=0.04)
+    assert segs[0].ellipse is None and segs[0].bs is not None
+
+
+def test_fair_fit_stays_close_with_few_poles():
+    from sketchcad.curves import eval_bspline, fair_fit
+    t = np.linspace(0, 2 * np.pi, 500, endpoint=False)
+    egg = np.stack([5 * np.cos(t) * (1 + 0.15 * np.cos(t)), 4 * np.sin(t)], 1)
+    noisy = egg + np.random.default_rng(2).normal(0, 0.01, egg.shape)
+    bs = fair_fit(noisy, True, tol=0.05)
+    assert len(bs.poles) < 30
+    dense = eval_bspline(bs, 4000)
+    d = np.sqrt(((egg[:, None, :] - dense[None]) ** 2).sum(2)).min(1)
+    assert d.max() < 0.06
+    # open piece: end points kept exactly
+    arc = egg[:200]
+    bo = fair_fit(arc, False, tol=0.05)
+    assert np.allclose(bo.poles[0], arc[0]) and np.allclose(bo.poles[-1], arc[-1])
+
+
+def test_fitted_curves_make_valid_occ_edges():
+    import cadquery as cq
+    from sketchcad.curves import fit_outline
+    from sketchcad.geometry import segments_wire
+    t = np.linspace(0, 2 * np.pi, 500, endpoint=False)
+    egg = np.stack([5 * np.cos(t) * (1 + 0.15 * np.cos(t)), 4 * np.sin(t)], 1)
+    for pts in (egg, np.stack([4 * np.cos(t), 3 * np.sin(t)], 1)):
+        w = segments_wire(fit_outline(pts, "corners", px_mm=0.04), np.array([1.0, 0, 0]), np.array([0, 0, 1.0]))
+        assert w.IsClosed()
+        s = cq.Solid.extrudeLinear(w, [], cq.Vector(0, 2, 0))
+        assert s.isValid() and s.Volume() > 0
+
+
+def test_axis_map_is_smooth_and_exact():
+    from sketchcad.scaling import solve_axis
+    m = solve_axis([(100, 300, 10.0), (300, 500, 12.0)])
+    assert np.allclose(m(m.breaks), m.mm)
+    x = np.linspace(50, 550, 5001)    # also outside the dimensioned range
+    y = m(x)
+    assert np.all(np.diff(y) > 0)
+    slope = np.diff(y) / np.diff(x)
+    assert np.abs(np.diff(slope)).max() < 0.002 * slope.mean()   # no kinks
+    assert np.allclose(m.inverse(y), x, atol=0.05)
+
+
+def test_shaded_mesh_keeps_creases():
+    import cadquery as cq
+    from sketchcad.geometry import mesh
+    from sketchcad.meshutil import shaded
+    box = cq.Workplane().box(4, 4, 4).val()
+    v, f = mesh(box, 0.01, 0.1)
+    cv, cf, cn = shaded(v, f)
+    # every corner normal of a box is one of the six face normals
+    assert np.allclose(np.abs(cn).max(1), 1.0, atol=1e-6)
+    cyl = cq.Workplane().cylinder(4, 2).val()
+    v, f = mesh(cyl, 0.01, 0.1)
+    cv, cf, cn = shaded(v, f)
+    side = np.abs(cn[:, 2]) < 0.5
+    r = cv[side, :2] / np.linalg.norm(cv[side, :2], axis=1, keepdims=True)
+    assert np.allclose((cn[side, :2] * r).sum(1), 1.0, atol=0.02)   # smooth: normal = radial

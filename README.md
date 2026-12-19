@@ -11,6 +11,8 @@ Exports **STL** (printing) and **STEP** (any CAD program).
 
 ![Signet ring built in three steps: band, head, stone seat cut](docs/signet_demo.png)
 
+![Before and after fair NURBS fitting: the same drawings, rendered in polished gold and with reflection stripes](docs/smooth_demo.png)
+
 ## Install (Fedora)
 
 ```bash
@@ -74,6 +76,11 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
      (`corners` keeps deliberate corners and straight runs, `smooth` makes one flowing curve,
      `lines` follows the pixels with straight segments), **Smoothing** (how much pen wobble to
      iron out) and **Corner angle** (how sharp a turn must be to stay a corner).
+   - **Snap to clean shapes** (on by default): a nearly straight run becomes an exact line, one
+     within a few degrees of level or upright becomes exactly level or upright, and a nearly
+     round outline becomes an exact circle or ellipse. Turn it off for a view whose lines are
+     meant to be slightly off (a gently bowed edge, a deliberate tilt). Raising **Smoothing**
+     makes it snap more readily.
 3. **Dimension**: drag between two points and type the real size in mm.
    Nearly-horizontal drags measure horizontal distance, nearly-vertical ones vertical; hold
    Shift to snap. Double-click a row in the list to edit it.
@@ -169,9 +176,27 @@ If you drew a view mirrored (e.g. a left side view), tick **Mirror left/right**.
   (e.g. the top view's width from the front view), so you only dimension each size once.
 - Each view is centred on its outline (a section on its revolve axis), so views line up.
 - Outlines become real CAD curves: straight runs become exact lines, corners are rebuilt where
-  the straight runs would meet (a pen always rounds them a little), and curves become splines.
+  the straight runs would meet (a pen always rounds them a little), round outlines become true
+  circles and ellipses, and every other curve becomes a **fair NURBS curve**: a cubic B-spline
+  with as few control points as it takes to stay within a pixel or two of your line, fitted
+  with a penalty on sudden changes of curvature. That's what keeps pen tremor and pixel steps
+  out of the surface, so reflections run smoothly over it the way they do on a polished piece.
+  Loft sections are faired the same way before they're blended.
+- The per-piece scales that make dimensions exact blend into each other smoothly (a monotone
+  cubic), so a curve crossing a dimension's end point doesn't pick up a kink.
 - Where views share a face exactly (very common: two views giving the same width), the CAD
   kernel's boolean is retried with a tiny tolerance until the solid comes out valid.
+
+### Surface quality: preview and export
+
+- The **3D model** tab shades the model smoothly, like polished metal, with sharp edges kept
+  crisp, and tessellates it finely for its size, so what you see is the surface itself rather
+  than its triangles.
+- **STEP** holds the exact surfaces (planes, cylinders, NURBS), with no triangles at all: use it
+  for MatrixGold, Rhino, Fusion and the like, or for any further CAD work.
+- **STL** is cut into triangles within the **STL accuracy** in Model settings (0.01 mm by
+  default) and no more than about 3 degrees apart, which is finer than casting resin or wax
+  printers resolve. Lower the accuracy value for an even finer mesh (bigger file).
 
 ### Command line
 
@@ -186,9 +211,10 @@ python examples/make_ring_example.py examples/ring   # generate the demo drawing
   (for example an inside pocket you only drew with dashed hidden lines) won't appear. Sections
   with a revolve axis are the way to get grooves and profiles into round parts.
 - **Reference** views are stored but don't shape the model.
-- Views that agree within about 0.5% of their size are treated as the same edge and don't trim
+- Views that agree within about 1% of their size are treated as the same edge and don't trim
   each other (two drawings of one edge never match exactly, and trimming by drawing noise
-  trips up the CAD kernel).
+  leaves flat slivers on curved surfaces). Where a view does trim, an edge of it that grazes
+  another view's surface can still leave a tiny flat (a fraction of a millimetre).
 - Edge rounding works on simple parts; on lofted or spline-heavy shapes the kernel often can't
   round every edge, and the model is shown unrounded with a warning.
 - Dimensions set lengths along an axis; angles, radii and diameters-as-circles aren't separate

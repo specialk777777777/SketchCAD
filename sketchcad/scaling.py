@@ -23,10 +23,34 @@ class AxisMap:
     def uniform(cls, scale: float) -> "AxisMap":
         return cls(np.array([0.0]), np.array([0.0]), scale)
 
+    def _slopes(self) -> np.ndarray:
+        """Monotone (Fritsch-Carlson) slopes at the breaks. Where the scale changes from one
+        piece to the next, the map bends smoothly instead of with a kink, so a drawn curve
+        crossing a dimension's end point doesn't pick up a corner. It still passes through
+        every break exactly, so every dimension still holds."""
+        b, m = self.breaks, self.mm
+        d = np.diff(m) / np.diff(b)
+        k = np.empty(len(b))
+        # Ends: match the common scale used outside the dimensioned range (no kink there either),
+        # within the limits that keep the map monotone.
+        k[0] = float(np.clip(self.base, 0.0, 3.0 * d[0]))
+        k[-1] = float(np.clip(self.base, 0.0, 3.0 * d[-1]))
+        k[1:-1] = np.where(d[:-1] * d[1:] > 0, 2.0 / (1.0 / d[:-1] + 1.0 / d[1:]), 0.0)  # harmonic mean
+        return k
+
     def __call__(self, px):
         px = np.asarray(px, float)
         b, m = self.breaks, self.mm
-        out = np.interp(px, b, m)
+        if len(b) > 2:
+            k = self._slopes()
+            i = np.clip(np.searchsorted(b, px) - 1, 0, len(b) - 2)
+            h = b[i + 1] - b[i]
+            t = np.clip((px - b[i]) / h, 0, 1)
+            h00, h10 = 2 * t ** 3 - 3 * t ** 2 + 1, t ** 3 - 2 * t ** 2 + t
+            h01, h11 = -2 * t ** 3 + 3 * t ** 2, t ** 3 - t ** 2
+            out = h00 * m[i] + h10 * h * k[i] + h01 * m[i + 1] + h11 * h * k[i + 1]
+        else:
+            out = np.interp(px, b, m)
         out = np.where(px < b[0], m[0] + (px - b[0]) * self.base, out)
         out = np.where(px > b[-1], m[-1] + (px - b[-1]) * self.base, out)
         return out
@@ -35,7 +59,11 @@ class AxisMap:
         """mm -> pixel (the map is increasing, so this is well defined)."""
         mm = np.asarray(mm, float)
         b, m = self.breaks, self.mm
-        out = np.interp(mm, m, b)
+        if len(b) > 2:
+            grid = np.linspace(b[0], b[-1], max(256, int(b[-1] - b[0]) * 4 + 1))
+            out = np.interp(mm, self(grid), grid)
+        else:
+            out = np.interp(mm, m, b)
         out = np.where(mm < m[0], b[0] + (mm - m[0]) / self.base, out)
         out = np.where(mm > m[-1], b[-1] + (mm - m[-1]) / self.base, out)
         return out
