@@ -370,17 +370,27 @@ def prepare(project: Project, views: list[View] | None = None) -> list[PreparedV
         allp = np.concatenate([m[0] for m in mapped])
         cu = (allp[:, 0].min() + allp[:, 0].max()) / 2
         cv_ = (allp[:, 1].min() + allp[:, 1].max()) / 2
-        if pv.view.origin:
+        has_origin = bool(pv.view.origin)
+        if has_origin:
             op = _orient_px(pv.view, np.array([pv.view.origin], float), pv.shape_px)[0]
             cu, cv_ = float(pv.umap(op[0])), float(pv.vmap(op[1]))
         if pv.revolve_axis:
             kind, c = pv.revolve_axis
             ap = _orient_px(pv.view, np.array([[c, c]], float), pv.shape_px)[0]
-            if kind == "h":
-                cv_ = float(pv.vmap(ap[1]))
+            a_mm = float(pv.vmap(ap[1])) if kind == "h" else float(pv.umap(ap[0]))
+            if has_origin:
+                # The marked origin wins: the axis keeps its own distance from it, so a revolve
+                # whose centre line isn't through the origin still lands where it was drawn.
+                off = a_mm - (cv_ if kind == "h" else cu)
+                if abs(off) < 1e-6:
+                    off = 0.0
             else:
-                cu = float(pv.umap(ap[0]))
-            pv.revolve_axis = (kind, 0.0)
+                if kind == "h":
+                    cv_ = a_mm
+                else:
+                    cu = a_mm
+                off = 0.0
+            pv.revolve_axis = (kind, off)
         pv.center = (cu, cv_)
         hs, vs, _, _ = _dim_intervals(pv.view, pv.shape_px, project)
         pv.dim_u = sorted({float(pv.umap(x)) - cu for a, b, _ in hs for x in (a, b)})
@@ -597,9 +607,10 @@ def _view_solid(pv: PreparedView, depth: float) -> cq.Shape | None:
         ow = _outline_wire(outer, pv.view, r, u, px, pv)
         iws = [_outline_wire(h, pv.view, r, u, px, pv) for h in holes]
         if pv.mode == "revolve":
-            kind, _ = pv.revolve_axis
+            kind, off = pv.revolve_axis
             axis_dir = r if kind == "h" else u
-            s = cq.Solid.revolve(ow, iws, 360.0, cq.Vector(0, 0, 0), cq.Vector(*axis_dir))
+            start = (u if kind == "h" else r) * off       # the axis' distance from the origin
+            s = cq.Solid.revolve(ow, iws, 360.0, cq.Vector(*start), cq.Vector(*(start + axis_dir)))
         else:
             off = cq.Vector(*(-n * depth))
             s = cq.Solid.extrudeLinear(ow.translate(off), [w.translate(off) for w in iws],
@@ -698,8 +709,11 @@ def _axis_loft(group: list[PreparedView], preps: list[PreparedView], project: Pr
         outer = _faired(max((o for o, _ in pv.outlines_mm), key=lambda o: abs(signed_area(o))), pv)
         if pv.outlines_mm[0][1]:
             warnings.append(f"{pv.label}: holes inside a loft profile are ignored.")
-        prof = np.stack([outer[:, 0], np.abs(outer[:, 1])], 1) if pv.revolve_axis[0] == "h" \
-            else np.stack([outer[:, 1], np.abs(outer[:, 0])], 1)
+        # Radius is measured from the drawn axis; along the axis, from the origin. The axis itself
+        # goes through the model origin (mark the ring's centre as the origin in the front view).
+        off = pv.revolve_axis[1]
+        prof = np.stack([outer[:, 0], np.abs(outer[:, 1] - off)], 1) if pv.revolve_axis[0] == "h" \
+            else np.stack([outer[:, 1], np.abs(outer[:, 0] - off)], 1)
         if pv.frame[0 if pv.revolve_axis[0] == "h" else 1] != A_letter:
             warnings.append(f"{pv.label}: its axis runs along {pv.frame[0]}, not {A_letter}; "
                             "all around-axis sections must share one axis.")

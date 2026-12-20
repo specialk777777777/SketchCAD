@@ -42,8 +42,16 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
 
 - **+ Step** (or Steps ▸ Add images to a new step) starts the next step; **+ Images** adds drawings
   to the selected step. ▲ ▼ reorder steps; untick *Include this step* to try the model without it.
-- Mark the model's centre in each drawing with the **Origin** tool (e.g. the ring's centre), so a
-  step drawn on its own sheet lands in the right place. *Move X/Y/Z* nudges a whole step.
+- **Origin first.** Adding images starts *Set origin* for each new drawing: a bar above the drawing
+  shows which one you're on, its Kind, and which way +X/+Y/+Z point. Click the model's 0,0,0 on it,
+  the same physical point on every drawing (e.g. the ring's centre), and it moves on to the next.
+  Clicks snap to hole centres and the outline's middle (hold Alt to place freely); **Enter** uses the
+  suggested point, **Skip** leaves one for later, **Esc** stops. Model ▸ Set origins (Ctrl+Shift+O)
+  goes round again. Each drawing's outline, its revolve axis and its step are then placed relative
+  to that point, so views and steps line up. The tree shows ⊕ on drawings that have one; the 3D
+  view's *Origin* box shows where 0,0,0 ended up. *Move X/Y/Z* nudges a whole step.
+- **Check drawings** warns when two drawings agree on a size but put it in different places
+  (their origins don't mark the same point), and when only some drawings in a step have an origin.
 - **Build to here** builds only up to the selected step.
 - Every step is cached (in memory and in `.sketchcad_cache/` next to the project). Editing a
   drawing rebuilds only its step; the rest is reused, also after reopening the project.

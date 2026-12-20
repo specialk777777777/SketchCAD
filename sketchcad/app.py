@@ -15,9 +15,9 @@ import cv2
 import numpy as np
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QIcon, QImage, QKeySequence,
-                           QPainterPath, QPen, QPixmap, QTransform)
+                           QPainterPath, QPen, QPixmap, QShortcut, QTransform)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
-                               QDoubleSpinBox, QFileDialog, QFormLayout, QGraphicsItem,
+                               QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGraphicsItem,
                                QGraphicsPixmapItem,
                                QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem,
                                QGraphicsView, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
@@ -233,6 +233,9 @@ class Canvas(QGraphicsView):
         self._relief_pm_cache: dict = {}
         self._handle_drag = None
         self.keep_zoom = False      # next show_view keeps the zoom and scroll (undo/redo)
+        # Origin tool: points a click snaps to (outline centre, hole centres), [(x, y, label)]
+        self.snap_points: list[tuple[float, float, str]] = []
+        self._hover_items = []
         self.set_tool("pan")
 
     def drawForeground(self, painter, rect):
@@ -244,6 +247,7 @@ class Canvas(QGraphicsView):
     def set_tool(self, tool: str):
         self.tool = tool
         self._angle_pending = None
+        self._clear_hover()
         self.setDragMode(QGraphicsView.ScrollHandDrag if tool == "pan" else QGraphicsView.NoDrag)
         self.viewport().setCursor(Qt.OpenHandCursor if tool == "pan" else
                                   Qt.SizeAllCursor if tool == "relief" else Qt.CrossCursor)
@@ -257,6 +261,9 @@ class Canvas(QGraphicsView):
         self.fit_items = []
         self.relief_items = []
         self.image_item = self.outline_item = None
+        self._hover_items = []
+        if view is not self.view:
+            self.snap_points = []
         keep = self.keep_zoom and self.view is not None and view is not None \
             and self.view.image_path == view.image_path
         self.keep_zoom = False
@@ -347,11 +354,31 @@ class Canvas(QGraphicsView):
             x, y = v.origin
             r = lw * 8
             pen = QPen(ORIGIN_COLOR, lw)
-            for it in (sc.addLine(x - r, y, x + r, y, pen), sc.addLine(x, y - r, x, y + r, pen),
-                       sc.addEllipse(x - r / 2, y - r / 2, r, r, pen)):
+            iw, ih = self.image_item.pixmap().width(), self.image_item.pixmap().height()
+            guide = QPen(QColor(ORIGIN_COLOR.red(), ORIGIN_COLOR.green(), ORIGIN_COLOR.blue(), 110),
+                         max(1.0, lw / 2), Qt.DashLine)
+            items = [sc.addLine(0, y, iw, y, guide), sc.addLine(x, 0, x, ih, guide),
+                     sc.addLine(x - r, y, x + r, y, pen), sc.addLine(x, y - r, x, y + r, pen),
+                     sc.addEllipse(x - r / 2, y - r / 2, r, r, pen)]
+            for it in items:
                 it.setZValue(3)
                 self.overlay_items.append(it)
-            self.overlay_items.append(self._label("origin", ORIGIN_COLOR, QPointF(x + r, y), "right"))
+            self.overlay_items.append(self._label("origin 0,0", ORIGIN_COLOR, QPointF(x + r, y + r), "right"))
+            fr = v.frame()
+            if fr and v.kind in ("front", "side", "top", "section"):
+                right, up = fr[0], fr[1]
+                xr = iw if not v.flip_h else 0
+                yu = 0 if not v.flip_v else ih
+                self.overlay_items.append(self._label(f"+{right}", ORIGIN_COLOR, QPointF(xr, y),
+                                                      "left" if not v.flip_h else "right"))
+                self.overlay_items.append(self._label(f"+{up}", ORIGIN_COLOR, QPointF(x, yu),
+                                                      "below" if not v.flip_v else "above"))
+        if self.tool == "origin":
+            for sx, sy, name in self.snap_points:
+                r = lw * 4
+                it = sc.addEllipse(sx - r, sy - r, 2 * r, 2 * r, QPen(ORIGIN_COLOR, max(1.0, lw / 2), Qt.DotLine))
+                it.setZValue(3)
+                self.overlay_items.append(it)
         if v.boundary:
             cx, cy, r = v.boundary
             it = sc.addEllipse(cx - r, cy - r, 2 * r, 2 * r, QPen(LINK_COLOR, lw, Qt.DashLine))
@@ -550,6 +577,10 @@ class Canvas(QGraphicsView):
         box.setPos(anchor)
         if place == "above":
             box.setTransform(QTransform.fromTranslate(-br.width() / 2, -br.height() - 4))
+        elif place == "below":
+            box.setTransform(QTransform.fromTranslate(-br.width() / 2, 4))
+        elif place == "left":
+            box.setTransform(QTransform.fromTranslate(-br.width() - 10, -br.height() / 2))
         else:
             box.setTransform(QTransform.fromTranslate(6, -br.height() / 2))
         box.setZValue(5)
@@ -675,8 +706,45 @@ class Canvas(QGraphicsView):
             self.scene().removeItem(self._rubber)
             self._rubber = None
 
+    def snapped_origin(self, p: QPointF, free: bool = False) -> tuple[QPointF, str]:
+        """Where an origin click at p lands: on a snap point within 14 screen px (unless free)."""
+        if free or not self.snap_points:
+            return p, ""
+        tol = 14.0 / max(1e-9, self.transform().m11())
+        best = min(self.snap_points, key=lambda s: (s[0] - p.x()) ** 2 + (s[1] - p.y()) ** 2)
+        if np.hypot(best[0] - p.x(), best[1] - p.y()) <= tol:
+            return QPointF(best[0], best[1]), best[2]
+        return p, ""
+
+    def _clear_hover(self):
+        for it in self._hover_items:
+            if it.scene() is self.scene():
+                self.scene().removeItem(it)
+        self._hover_items = []
+
+    def _show_origin_hover(self, p: QPointF, free: bool):
+        self._clear_hover()
+        if self.image_item is None:
+            return
+        q, name = self.snapped_origin(p, free)
+        pen = QPen(ORIGIN_COLOR, 1.5)
+        pen.setCosmetic(True)
+        r = 18.0 / max(1e-9, self.transform().m11())
+        for it in (self.scene().addLine(q.x() - r, q.y(), q.x() + r, q.y(), pen),
+                   self.scene().addLine(q.x(), q.y() - r, q.x(), q.y() + r, pen)):
+            it.setZValue(9)
+            self._hover_items.append(it)
+        if name:
+            self._hover_items.append(self._label(f"snap: {name}", ORIGIN_COLOR, QPointF(q.x() + r, q.y()), "right"))
+
+    def leaveEvent(self, e):
+        self._clear_hover()
+        super().leaveEvent(e)
+
     def mouseMoveEvent(self, e):
         p = self._pt(e)
+        if self.tool == "origin" and self._handle_drag is None:
+            self._show_origin_hover(p, bool(e.modifiers() & Qt.AltModifier))
         if self._handle_drag is not None:
             self._handle_drag(p.x(), p.y())
             self.redraw_overlays()
@@ -696,6 +764,8 @@ class Canvas(QGraphicsView):
             pen.setCosmetic(True)
             self._rubber = self.scene().addLine(vtx.x(), vtx.y(), p.x(), p.y(), pen)
             self._rubber.setZValue(10)
+            return
+        if self._drag_start is not None and self.tool == "origin":
             return
         if self._drag_start is not None:
             s = self._drag_start
@@ -740,7 +810,9 @@ class Canvas(QGraphicsView):
             self._drag_start = None
             self._clear_rubber()
             if self.tool == "origin":
-                self.drawn.emit("origin", [p.x(), p.y()])
+                q, _ = self.snapped_origin(p, bool(e.modifiers() & Qt.AltModifier))
+                self._clear_hover()
+                self.drawn.emit("origin", [q.x(), q.y()])
                 return
             if (p - s).manhattanLength() < 4:
                 return
@@ -837,6 +909,12 @@ class Preview3D(QWidget):
         self.grid_cb.setChecked(True)
         self.grid_cb.toggled.connect(lambda on: self.grid is not None and self.grid.setVisible(on))
         bar.addWidget(self.grid_cb)
+        self.axes_cb = QCheckBox("Origin")
+        self.axes_cb.setChecked(True)
+        self.axes_cb.setToolTip("Show the model's 0,0,0 (the Origin you marked on the drawings) with its axes:\n"
+                                "X blue, Y yellow, Z green")
+        self.axes_cb.toggled.connect(lambda on: self.axes is not None and self.axes.setVisible(on))
+        bar.addWidget(self.axes_cb)
         bar.addStretch(1)
         b = QPushButton("Save image…")
         b.setToolTip("Save what the 3D view shows as a PNG picture")
@@ -867,6 +945,7 @@ class Preview3D(QWidget):
         lay.addWidget(self.issues)
         self.mesh_item = None
         self.grid = None
+        self.axes = None
         show = _qsettings().value("preview/light_panel", "true") in (True, "true")
         self.light_btn.toggled.connect(self._toggle_panel)
         self.light_btn.setChecked(show)
@@ -1115,6 +1194,14 @@ class Preview3D(QWidget):
         self.grid.translate(0, 0, -float(np.ptp(verts[:, 2])) / 2 - 0.01)
         self.grid.setVisible(self.grid_cb.isChecked())
         self.gl.addItem(self.grid)
+        if self.axes is not None:
+            self.gl.removeItem(self.axes)
+        self.axes = gl.GLAxisItem()
+        a = max(1.0, ext * 0.6)
+        self.axes.setSize(a, a, a)
+        self.axes.translate(*(-c).astype(float))      # the mesh is shown centred; 0,0,0 sits at -c
+        self.axes.setVisible(self.axes_cb.isChecked())
+        self.gl.addItem(self.axes)
         self._apply_background()
         self.gl.setCameraPosition(distance=ext * 2.5)
 
@@ -1269,7 +1356,16 @@ class MainWindow(QMainWindow):
         self.canvas.drawn.connect(self.on_drawn)
         self.preview = Preview3D()
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.canvas, "01  " + P.nameplate("Drawing", "Чертёж"))
+        self._origin_queue: list[str] = []     # drawings still waiting for their origin (setup mode)
+        self._origin_n = 0
+        self._origin_active = False
+        self.canvas_page = QWidget()
+        cl = QVBoxLayout(self.canvas_page)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+        cl.addWidget(self._build_origin_banner())
+        cl.addWidget(self.canvas, 1)
+        self.tabs.addTab(self.canvas_page, "01  " + P.nameplate("Drawing", "Чертёж"))
         self.tabs.addTab(self.preview, "02  " + P.nameplate("3D model", "Модель"))
 
         self.side = self._build_side_panel()
@@ -1341,6 +1437,8 @@ class MainWindow(QMainWindow):
         em.addAction(self.redo_action)
         mm = self.menuBar().addMenu("&Model")
         mm.addAction(act("Check drawings", self.check_drawings, "Ctrl+K"))
+        mm.addAction(act("Set origins…", lambda: self.start_origin_setup(), "Ctrl+Shift+O",
+                         "Go through the drawings and click each one's origin"))
         mm.addAction(act("Build 3D model", self.build_model))
         mm.addAction(act("Model settings…", self.model_settings, "Ctrl+,"))
         mm.addAction(act("Clear build cache", self.clear_cache))
@@ -1370,8 +1468,9 @@ class MainWindow(QMainWindow):
                 ("radius", "R", "4", "Radius: drag from the centre to the edge"),
                 ("angle", "Angle", "5", "Angle: drag from the corner along the first arm, then click on the second arm"),
                 ("crop", "Crop", "6", "Drag a box around the part of the image that is the drawing"),
-                ("origin", "Origin", "7", "Click the point in this drawing that is the model's centre "
-                 "(e.g. the ring's centre), so later steps line up"),
+                ("origin", "Origin", "7", "Click the point in this drawing that is the model's 0,0,0 "
+                 "(e.g. the ring's centre), the same point on every drawing, so the views and steps line up. "
+                 "Snaps to hole centres and the outline's middle; hold Alt to place freely."),
                 ("axis", "Revolve axis", "8", "Sections only: drag the centre line to spin the profile around"),
                 ("section_line", "Section line", "9", "On a main view: drag the cutting line, then pick the "
                  "section drawing it belongs to. For around-the-ring sections drag from the centre outward."),
@@ -1407,6 +1506,144 @@ class MainWindow(QMainWindow):
         tb.addAction(act("Export STL", lambda: self.export("stl")))
         tb.addAction(act("Export STEP", lambda: self.export("step")))
         tb.addAction(act("Open in viewer", self.open_in_viewer, tip="Open the model in your default STL viewer"))
+
+    # ---- origin setup: the first step for every new drawing
+    def _build_origin_banner(self) -> QWidget:
+        box = QFrame()
+        box.setObjectName("panel")
+        lay = QHBoxLayout(box)
+        lay.setContentsMargins(10, 6, 10, 6)
+        self.ob_text = QLabel()
+        self.ob_text.setWordWrap(True)
+        self.ob_kind = QComboBox()
+        self.ob_kind.addItems(VIEW_KINDS)
+        self.ob_kind.setToolTip("What this drawing shows. Its axes are labelled at the origin.")
+        self.ob_kind.currentTextChanged.connect(self._origin_kind_changed)
+        self.ob_suggest = QPushButton("Use suggested")
+        self.ob_suggest.setToolTip("Put the origin on the suggested point: the centre of the largest hole "
+                                   "(a ring's finger hole) or else the middle of the outline  [Enter]")
+        self.ob_suggest.clicked.connect(self._origin_use_suggested)
+        b_skip = QPushButton("Skip")
+        b_skip.setToolTip("Leave this drawing without an origin for now (it is centred on its outline)")
+        b_skip.clicked.connect(self._origin_skip)
+        b_done = QPushButton("Done")
+        b_done.setToolTip("Stop setting origins  [Esc]")
+        b_done.clicked.connect(self._origin_finish)
+        lay.addWidget(self.ob_text, 1)
+        lay.addWidget(QLabel("Kind"))
+        lay.addWidget(self.ob_kind)
+        lay.addWidget(self.ob_suggest)
+        lay.addWidget(b_skip)
+        lay.addWidget(b_done)
+        for key, slot in ((Qt.Key_Return, self._origin_use_suggested), (Qt.Key_Enter, self._origin_use_suggested),
+                          (Qt.Key_Escape, self._origin_finish)):
+            sc = QShortcut(QKeySequence(key), self.canvas_page)
+            sc.setContext(Qt.WidgetWithChildrenShortcut)
+            sc.activated.connect(lambda f=slot: self._origin_active and f())
+        box.setVisible(False)
+        self.origin_banner = box
+        return box
+
+    def start_origin_setup(self, views: list[View] | None = None):
+        """Walk through drawings one by one and have the origin clicked on each. With no list: every
+        drawing used for geometry that has no origin yet (or all of them if they all have one)."""
+        if views is None:
+            geo = [v for v in self.project.views if v.kind in ("front", "side", "top", "section")]
+            views = [v for v in geo if not v.origin] or geo
+        self._origin_queue = [v.id for v in views if v.kind not in ("detail", "reference")]
+        self._origin_n = len(self._origin_queue)
+        self._origin_active = True
+        if not self._origin_queue:
+            self.statusBar().showMessage("No drawings to set an origin on: details and references don't need one.", 5000)
+            return
+        self._origin_goto(self._origin_queue[0])
+
+    def _origin_goto(self, vid: str):
+        self._cur_view = vid
+        self._refresh_tree()            # selects it and shows it
+        self.tool_actions["origin"].setChecked(True)
+        self.canvas.set_tool("origin")
+        self._update_origin_banner()
+        self.canvas.setFocus()
+
+    def _update_origin_banner(self):
+        v = self.current
+        active = bool(self._origin_queue) and v is not None and v.id in self._origin_queue
+        self.origin_banner.setVisible(self._origin_active)
+        if not self._origin_queue:
+            return
+        total = self._origin_total()
+        if not active:
+            self.ob_text.setText(f"<b>Set origins</b>: {len(self._origin_queue)} drawing(s) left. "
+                                 "Pick one in the list, or press Done.")
+            return
+        done = total - len(self._origin_queue) + 1
+        fr = v.frame()
+        axes = f" (right = +{fr[0]}, up = +{fr[1]})" if fr and v.kind != "reference" else ""
+        self.ob_text.setText(
+            f"<b>Step 1 · Set origin</b> · drawing {done} of {total}: <i>{v.name or v.kind}</i>{axes}<br>"
+            "Click the point that is the model's 0,0,0 on this drawing, the same physical point on every "
+            "drawing (e.g. the ring's centre). Clicks snap to the outline's middle and hole centres; "
+            "hold Alt to place freely.")
+        self.ob_kind.blockSignals(True)
+        self.ob_kind.setCurrentText(v.kind)
+        self.ob_kind.blockSignals(False)
+        sug = self._origin_suggestion()
+        self.ob_suggest.setEnabled(sug is not None)
+        self.ob_suggest.setText(f"Use {sug[2]}" if sug else "Use suggested")
+
+    def _origin_total(self) -> int:
+        self._origin_n = max(self._origin_n, len(self._origin_queue))
+        return self._origin_n
+
+    def _origin_suggestion(self):
+        pts = self.canvas.snap_points
+        return pts[0] if pts else None
+
+    def _origin_kind_changed(self, kind: str):
+        v = self.current
+        if v is None or kind == v.kind:
+            return
+        self.f_kind.setCurrentText(kind)      # goes through on_props: undo, tree text, outline
+        if kind in ("detail", "reference") and v.id in self._origin_queue:
+            self._origin_queue.remove(v.id)   # these don't need an origin
+            self._origin_advance()
+            return
+        self._update_origin_banner()
+
+    def _origin_use_suggested(self):
+        sug = self._origin_suggestion()
+        if sug is None:
+            self.statusBar().showMessage("No outline found yet to suggest a point; click the origin instead.", 5000)
+            return
+        self.on_drawn("origin", [sug[0], sug[1]])
+
+    def _origin_skip(self):
+        v = self.current
+        if v is not None and v.id in self._origin_queue:
+            self._origin_queue.remove(v.id)
+        self._origin_advance()
+
+    def _origin_advance(self):
+        if self._origin_queue:
+            self._origin_goto(self._origin_queue[0])
+        else:
+            self._origin_finish()
+
+    def _origin_finish(self):
+        was = self._origin_active
+        self._origin_active = False
+        self._origin_queue = []
+        self._origin_n = 0
+        self.origin_banner.setVisible(False)
+        if was:
+            self.tool_actions["dimension"].setChecked(True)
+            self.canvas.set_tool("dimension")
+            missing = [v.name or v.kind for v in self.project.views
+                       if v.kind in ("front", "side", "top", "section") and not v.origin]
+            self.statusBar().showMessage(
+                "Origins set. Next: add dimensions (Dimension tool, 2)." if not missing else
+                f"Origin setup closed; still without an origin: {', '.join(missing)} (Model ▸ Set origins).")
 
     def _build_side_panel(self) -> QWidget:
         stack = QStackedWidget()
@@ -2048,6 +2285,8 @@ class MainWindow(QMainWindow):
         extra = ""
         if v.kind == "section" and v.effective_section_mode() == "loft":
             extra = " (station from line)" if v.parent and v.marker else f" @ {v.station:g}{'°' if v.axis else ' mm'}"
+        if v.kind in ("front", "side", "top", "section"):
+            extra += "  ⊕" if v.origin else "  (no origin)"
         return f"{v.name or os.path.basename(v.image_path)}\n[{v.kind}]{extra}"
 
     def _refresh_tree(self):
@@ -2212,6 +2451,7 @@ class MainWindow(QMainWindow):
         guesses = ["front", "side", "top"]
         st = self.current_step
         first = None
+        new_views = []
         for i, fpath in enumerate(files):
             base = os.path.splitext(os.path.basename(fpath))[0].lower()
             kind = next((k for k in VIEW_KINDS if k in base), None)
@@ -2220,11 +2460,16 @@ class MainWindow(QMainWindow):
                 kind = next((g for g in guesses if g not in used), "reference")
             v = View(fpath, kind, os.path.splitext(os.path.basename(fpath))[0], step=st.id)
             self.project.views.append(v)
+            new_views.append(v)
             first = first or v
         self._cur_view = first.id
         self._mark_dirty()
         self._refresh_tree()
-        self.statusBar().showMessage("Check each view's Kind on the right, then add dimensions with the Dimension tool.")
+        # First step for each new drawing: its kind and origin, so every view lands in the right place.
+        if any(v.kind in ("front", "side", "top", "section") for v in new_views):
+            self.start_origin_setup(new_views)
+        else:
+            self.statusBar().showMessage("Check each view's Kind on the right, then add dimensions with the Dimension tool.")
 
     def open_dialog(self):
         p, _ = QFileDialog.getOpenFileName(self, "Open project", "", "SketchCAD project (*.json)")
@@ -2317,7 +2562,8 @@ class MainWindow(QMainWindow):
         self._sync_kind_ui()
         self._refresh_dims()
         self._refresh_reliefs()
-        self.tabs.setCurrentWidget(self.canvas)
+        self.tabs.setCurrentWidget(self.canvas_page)
+        self._update_origin_banner()
         self.outline_timer.start()
 
     def _sync_kind_ui(self):
@@ -2380,11 +2626,33 @@ class MainWindow(QMainWindow):
         self.canvas.redraw_overlays()
         self.outline_timer.start()
 
+    @staticmethod
+    def _snap_points(ols) -> list[tuple[float, float, str]]:
+        """Likely origins on a drawing: hole centres (largest first), then the outline's middle."""
+        pts = []
+        holes = sorted((h for o in ols for h in o.holes), key=lambda h: -float(np.ptp(h[:, 0]) * np.ptp(h[:, 1])))
+        for i, h in enumerate(holes[:6]):
+            pts.append((float(h[:, 0].min() + h[:, 0].max()) / 2, float(h[:, 1].min() + h[:, 1].max()) / 2,
+                        "hole centre" if i == 0 else f"hole {i + 1} centre"))
+        if ols:
+            allp = np.concatenate([o.outer for o in ols])
+            pts.append((float(allp[:, 0].min() + allp[:, 0].max()) / 2,
+                        float(allp[:, 1].min() + allp[:, 1].max()) / 2, "outline middle"))
+            if len(ols) > 1:
+                for o in ols[:6]:
+                    pts.append((float(o.outer[:, 0].min() + o.outer[:, 0].max()) / 2,
+                                float(o.outer[:, 1].min() + o.outer[:, 1].max()) / 2, "shape middle"))
+        return pts
+
     def refresh_outline(self):
         v = self.current
-        if not v or not self.show_outline.isChecked() or v.kind not in ("front", "side", "top", "section"):
+        geo = v is not None and v.kind in ("front", "side", "top", "section")
+        if not geo or not self.show_outline.isChecked():
             self.canvas.set_outline(None)
             self.canvas.set_fit(None)
+        if not geo:
+            self.canvas.snap_points = []
+            self._update_origin_banner()
             return
         try:
             from .geometry import view_mask
@@ -2393,6 +2661,12 @@ class MainWindow(QMainWindow):
             mask, _ = view_mask(v, gray, self.project)
             ols = outlines(mask, self.project.settings.min_area_frac)
             n = len(ols)
+            self.canvas.snap_points = self._snap_points(ols)
+            if self.canvas.tool == "origin":
+                self.canvas.redraw_overlays()
+            self._update_origin_banner()
+            if not self.show_outline.isChecked():
+                return
             self.canvas.set_outline(mask)
             fitted = []
             if self.show_fit.isChecked():
@@ -2450,8 +2724,14 @@ class MainWindow(QMainWindow):
         elif tool == "crop":
             self._set_and_refresh(crop=data)
         elif tool == "origin":
-            self._set_and_refresh(origin=data)
-            self.statusBar().showMessage("Origin set: this drawing's outline is placed relative to it.", 5000)
+            self._set_and_refresh(origin=[float(data[0]), float(data[1])])
+            it = self.tree.currentItem()
+            if it:
+                it.setText(0, self._view_text(v))
+            self.statusBar().showMessage(f"Origin set on {v.name or v.kind}: its outline is placed relative to it.", 5000)
+            if v.id in self._origin_queue:
+                self._origin_queue.remove(v.id)
+                QTimer.singleShot(250, self._origin_advance)    # a moment to see where it landed
         elif tool == "axis":
             if v.kind != "section":
                 QMessageBox.information(self, "Revolve axis",

@@ -440,3 +440,32 @@ def test_depth_map_along_the_surface_normal(ring, tmp_path):
         out[normal] = rmax(40) - rmax(0)   # the band is round here, so only the relief differs
     assert out[False] == pytest.approx(-0.3 * (1 - math.cos(math.radians(40))), abs=0.02)
     assert out[True] == pytest.approx(0.0, abs=0.02)
+
+
+def test_origin_places_revolve_axis_and_flags_misplaced_views(tmp_path):
+    subprocess.check_call([sys.executable, os.path.join(ROOT, "examples", "make_ring_example.py"), str(tmp_path)])
+    from sketchcad.advisor import check
+    from sketchcad.geometry import bbox, build, prepare
+    p = Project.load(str(tmp_path / "ring.sketchcad.json"))
+    cx = cy = 450.0
+    for v in p.views:
+        v.origin = [cx, cy]
+    # Origins on the same physical point (the ring's centre) leave the ring exactly as before.
+    x, y, z = bbox(build(p))
+    assert x == pytest.approx(21.0, abs=0.25) and z == pytest.approx(21.0, abs=0.25)
+    assert not [i for i in check(p) if "apart" in i.message]
+    # A revolve axis drawn away from the origin keeps its distance from it instead of being
+    # pulled onto it.
+    sec = p.views[3]
+    sec.origin = [cx, cy - 150]
+    pv = prepare(p, [sec])[0]
+    assert pv.revolve_axis[0] == "h"
+    assert pv.revolve_axis[1] == pytest.approx(-150 * pv.vmap.mean_scale(), rel=1e-3)
+    sec.origin = [cx, cy]
+    # A drawing whose origin marks a different point is reported, with how far it's off.
+    p.views[1].origin = [cx, cy - 50]
+    msgs = [i.message for i in check(p) if "apart" in i.message]
+    assert msgs and "height (Z)" in msgs[0]
+    # Some drawings with an origin and some without: warned.
+    p.views[1].origin = None
+    assert any("have an origin and some don't" in i.message for i in check(p))
