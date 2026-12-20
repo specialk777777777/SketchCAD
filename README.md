@@ -131,6 +131,12 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
 11. **Adjust markers by dragging**: with **Pan / zoom** selected, every marker shows small amber
     handles: dimension ends, the origin, the revolve axis, section lines, detail circles (centre
     and edge) and the crop corners. Drag one to move it; the outline and dimensions follow.
+12. **Arrange the window**: drag the dotted dividers between panels (they turn amber) to resize
+    them, or drag a side panel all the way shut. **View** menu: Ctrl+[ hides or shows the steps
+    and journal on the left, Ctrl+] the settings on the right, Ctrl+L the lighting panel, **F11**
+    (or double-clicking a tab) is focus mode with both side panels away. Click a settings box's
+    title (▾ View, ▾ Dimensions, ▾ Depth maps) to fold it. The layout is remembered between
+    sessions; View ▸ Reset layout puts it back.
 
 ### Depth maps: filigree, engraving and texture
 

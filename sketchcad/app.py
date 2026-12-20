@@ -851,6 +851,46 @@ def _qsettings():
     return QSettings("SketchCAD", "SketchCAD")
 
 
+class CollapsibleBox(QGroupBox):
+    """A group box whose title folds it away: click the title to hide or show what is in it.
+    Remembers its state in QSettings under ui/fold/<key>."""
+
+    def __init__(self, title: str, key: str):
+        super().__init__()
+        self._title = title
+        self._key = f"ui/fold/{key}"
+        self._open = _qsettings().value(self._key, "true") in (True, "true")
+        self.setToolTip("Click the title to fold this panel away or open it again")
+        self._retitle()
+
+    def _retitle(self):
+        self.setTitle(("▾ " if self._open else "▸ ") + self._title)
+
+    def showEvent(self, e):  # children are added after __init__, so apply the stored state here
+        super().showEvent(e)
+        if not self._open:
+            self._apply()
+
+    def _apply(self):
+        for w in self.findChildren(QWidget, options=Qt.FindDirectChildrenOnly):
+            w.setVisible(self._open)
+        # folded: just the title strip (the layout's margins would otherwise keep an empty panel)
+        self.setMaximumHeight(16777215 if self._open else 22)
+
+    def set_open(self, on: bool):
+        self._open = on
+        self._retitle()
+        self._apply()
+        _qsettings().setValue(self._key, "true" if on else "false")
+
+    def mousePressEvent(self, e):
+        if e.position().y() < 24:
+            self.set_open(not self._open)
+            e.accept()
+            return
+        super().mousePressEvent(e)
+
+
 def load_lighting():
     import json
     from .lighting import Lighting
@@ -925,24 +965,43 @@ class Preview3D(QWidget):
         self.light_btn.setToolTip("Show or hide the lighting and metal controls")
         bar.addWidget(self.light_btn)
         lay.addLayout(bar)
-        mid = QHBoxLayout()
-        mid.setSpacing(0)
+        mid = QSplitter(Qt.Horizontal)
+        mid.setHandleWidth(6)
+        self.mid_split = mid
         try:
             import pyqtgraph.opengl as gl  # noqa: F401
             self._gl_mod = gl
             self.gl = _make_gl_view(gl, self)
             self.gl.setCameraPosition(distance=60, elevation=25, azimuth=-50)
-            mid.addWidget(self.gl, 1)
+            mid.addWidget(self.gl)
         except Exception as ex:  # pragma: no cover - depends on the machine's OpenGL
             self.info.setText(f"3D preview unavailable ({ex}). Use 'Open in viewer' after building.")
         self.light_panel = self._build_light_panel()
         mid.addWidget(self.light_panel)
-        lay.addLayout(mid, 1)
-        lay.addWidget(self.info)
+        mid.setStretchFactor(0, 1)
+        mid.setCollapsible(0, False)
+        mid.setCollapsible(mid.count() - 1, False)
+        bottom = QWidget()
+        bl = QVBoxLayout(bottom)
+        bl.setContentsMargins(0, 0, 0, 0)
+        bl.addWidget(self.info)
         self.issues = QListWidget()
-        self.issues.setMaximumHeight(140)
         self.issues.setWordWrap(True)
-        lay.addWidget(self.issues)
+        bl.addWidget(self.issues, 1)
+        vsplit = QSplitter(Qt.Vertical)
+        vsplit.setHandleWidth(6)
+        vsplit.addWidget(mid)
+        vsplit.addWidget(bottom)
+        vsplit.setStretchFactor(0, 1)
+        vsplit.setCollapsible(0, False)
+        vsplit.setSizes([760, 110])
+        self.v_split = vsplit
+        lay.addWidget(vsplit, 1)
+        st = _qsettings()
+        for name, sp in (("preview/split_h", mid), ("preview/split_v", vsplit)):
+            state = st.value(name)
+            if state is not None:
+                sp.restoreState(state)
         self.mesh_item = None
         self.grid = None
         self.axes = None
@@ -1023,11 +1082,15 @@ class Preview3D(QWidget):
         sc.setWidget(box)
         sc.setWidgetResizable(True)
         sc.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        sc.setFixedWidth(290)
+        sc.setMinimumWidth(box.minimumSizeHint().width() + 16)
         return sc
 
     def _toggle_panel(self, on: bool):
         self.light_panel.setVisible(on)
+        if on and self.mid_split.sizes()[-1] < 230:
+            sz = self.mid_split.sizes()
+            total = sum(sz)
+            self.mid_split.setSizes([max(total - 290, 100)] + [0] * (len(sz) - 2) + [290])
         self.light_btn.setText("Lighting ◂" if on else "Lighting ▸")
         _qsettings().setValue("preview/light_panel", "true" if on else "false")
 
@@ -1350,7 +1413,7 @@ class MainWindow(QMainWindow):
         self.journal.setMinimumHeight(110)
         self.journal.setToolTip("What SketchCAD did this session, newest last")
         ll.addWidget(self.journal)
-        left.setMaximumWidth(300)
+        left.setMinimumWidth(150)
 
         self.canvas = Canvas()
         self.canvas.drawn.connect(self.on_drawn)
@@ -1372,18 +1435,35 @@ class MainWindow(QMainWindow):
         side_scroll = QScrollArea()
         side_scroll.setWidget(self.side)
         side_scroll.setWidgetResizable(True)
-        side_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        side_scroll.setMinimumWidth(max(340, self.side.minimumSizeHint().width() + 14))
+        side_scroll.setMinimumWidth(240)
         split = QSplitter()
+        split.setHandleWidth(6)
         split.addWidget(left)
         split.addWidget(self.tabs)
         split.addWidget(side_scroll)
         split.setStretchFactor(1, 1)
-        split.setSizes([250, 850, 340])
-        self.setCentralWidget(split)
+        split.setCollapsible(1, False)
+        self._side_w = min(max(self.side.minimumSizeHint().width() + 24, 300), 520)
+        split.setSizes([250, 850, self._side_w])
+        self.split = split
+        self._panel_size = {0: 250, 2: self._side_w}     # last open width of each side panel
+        state = _qsettings().value("ui/main_split")
+        if state is not None:
+            split.restoreState(state)
+        # The grain overlay must not be a child of the splitter: QSplitter turns every child
+        # widget into a pane, so it used to steal a blank column on the right.
+        central = QWidget()
+        cl = QVBoxLayout(central)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.addWidget(split)
+        self.setCentralWidget(central)
+        self.tabs.tabBarDoubleClicked.connect(lambda _i: self.toggle_focus())
+        self.tabs.tabBar().setToolTip("Double-click a tab for focus mode (hides both side panels)")
         self._build_toolbar()
+        split.splitterMoved.connect(lambda *_: self._sync_panel_actions())
+        self._sync_panel_actions()
         self.statusBar().messageChanged.connect(lambda t: self.journal.add(t, P.journal_state(t)))
-        P.Grain(split)
+        P.Grain(central)
 
         self.outline_timer = QTimer(self, singleShot=True, interval=250)
         self.outline_timer.timeout.connect(self.refresh_outline)
@@ -1447,6 +1527,25 @@ class MainWindow(QMainWindow):
         sm.addAction(act("Add images to a new step…", self.add_images_new_step, "Ctrl+Shift+I"))
         sm.addAction(act("Build to selected step", self.build_to_here))
         sm.addAction(act("Delete step", self.delete_step))
+        vm = self.menuBar().addMenu("&View")
+        self.left_action = act("Steps and journal panel", lambda on: self.show_panel(0, on), "Ctrl+[",
+                               "Show or hide the steps tree and journal on the left")
+        self.right_action = act("Settings panel", lambda on: self.show_panel(2, on), "Ctrl+]",
+                                "Show or hide the view / step settings on the right")
+        self.light_action = act("Lighting controls", lambda on: self.preview.light_btn.setChecked(on), "Ctrl+L",
+                                "Show or hide the lighting panel next to the 3D view")
+        for a in (self.left_action, self.right_action, self.light_action):
+            a.setCheckable(True)
+            vm.addAction(a)
+        self.light_action.setChecked(self.preview.light_btn.isChecked())
+        self.preview.light_btn.toggled.connect(self.light_action.setChecked)
+        vm.addSeparator()
+        vm.addAction(act("Focus mode", self.toggle_focus, "F11",
+                         "Hide both side panels so the drawing or 3D view gets the whole window; again to bring them back"))
+        vm.addAction(act("Fold all settings boxes", lambda: self._fold_all(False)))
+        vm.addAction(act("Open all settings boxes", lambda: self._fold_all(True)))
+        vm.addSeparator()
+        vm.addAction(act("Reset layout", self.reset_layout))
 
         tb.addAction(act("Add images", self.add_images))
         tb.addAction(act("Save", self.save))
@@ -1655,7 +1754,7 @@ class MainWindow(QMainWindow):
     def _build_step_panel(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        box = QGroupBox(P.nameplate("Step", "Шаг"))
+        box = CollapsibleBox(P.nameplate("Step", "Шаг"), "step")
         f = QFormLayout(box)
         self.s_name = QLineEdit()
         self.s_name.editingFinished.connect(self.on_step_props)
@@ -1696,7 +1795,7 @@ class MainWindow(QMainWindow):
     def _build_view_panel(self) -> QWidget:
         w = QWidget()
         lay = QVBoxLayout(w)
-        box = QGroupBox(P.nameplate("View", "Вид"))
+        box = CollapsibleBox(P.nameplate("View", "Вид"), "view")
         f = QFormLayout(box)
         self.f_step = QComboBox()
         self.f_step.setToolTip("Which build step this drawing belongs to")
@@ -1804,7 +1903,7 @@ class MainWindow(QMainWindow):
         f.addRow(row)
         lay.addWidget(box)
 
-        dbox = QGroupBox(P.nameplate("Dimensions, mm", "Размеры"))
+        dbox = CollapsibleBox(P.nameplate("Dimensions, mm", "Размеры"), "dims")
         dl = QVBoxLayout(dbox)
         self.dim_table = QTableWidget(0, 3)
         self.dim_table.setHorizontalHeaderLabels(["Label", "Value", "Measures"])
@@ -1842,7 +1941,7 @@ class MainWindow(QMainWindow):
         return w
 
     def _build_relief_box(self) -> QWidget:
-        box = QGroupBox(P.nameplate("Depth maps", "Рельеф"))
+        box = CollapsibleBox(P.nameplate("Depth maps", "Рельеф"), "relief")
         lay = QVBoxLayout(box)
         self.r_list = QListWidget()
         self.r_list.setMaximumHeight(70)
@@ -2935,7 +3034,58 @@ class MainWindow(QMainWindow):
         export(self.shape, p, relief_mesh=self.relief_mesh)
         subprocess.Popen(["xdg-open", p])
 
+    # ---- panel layout
+    def _sync_panel_actions(self):
+        sizes = self.split.sizes()
+        for i, a in ((0, getattr(self, "left_action", None)), (2, getattr(self, "right_action", None))):
+            if sizes[i] > 0:
+                self._panel_size[i] = sizes[i]
+            if a is not None:
+                a.blockSignals(True)
+                a.setChecked(sizes[i] > 0)
+                a.blockSignals(False)
+
+    def show_panel(self, i: int, on: bool):
+        sizes = self.split.sizes()
+        if on == (sizes[i] > 0):
+            return
+        if not on:
+            self._panel_size[i] = sizes[i]
+        want = self._panel_size.get(i, 300) if on else 0
+        sizes[1] += sizes[i] - want
+        sizes[i] = want
+        self.split.setSizes(sizes)
+        self._sync_panel_actions()
+
+    def toggle_focus(self):
+        sizes = self.split.sizes()
+        hide = sizes[0] > 0 or sizes[2] > 0
+        self.show_panel(0, not hide)
+        self.show_panel(2, not hide)
+        self.statusBar().showMessage("Focus mode: F11 (or double-click the tab) brings the panels back."
+                                     if hide else "Panels back.", 4000)
+
+    def _fold_all(self, on: bool):
+        for b in self.findChildren(CollapsibleBox):
+            b.set_open(on)
+
+    def reset_layout(self):
+        self._panel_size = {0: 250, 2: self._side_w}
+        total = sum(self.split.sizes())
+        self.split.setSizes([250, max(total - 250 - self._side_w, 300), self._side_w])
+        self._fold_all(True)
+        self.preview.light_btn.setChecked(True)
+        self.preview.v_split.setSizes([760, 110])
+        self._sync_panel_actions()
+
+    def _save_layout(self):
+        st = _qsettings()
+        st.setValue("ui/main_split", self.split.saveState())
+        st.setValue("preview/split_h", self.preview.mid_split.saveState())
+        st.setValue("preview/split_v", self.preview.v_split.saveState())
+
     def closeEvent(self, e):
+        self._save_layout()
         if self.dirty and self.project.views:
             r = QMessageBox.question(self, "Unsaved changes", "Save the project before closing?",
                                      QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
@@ -2954,6 +3104,9 @@ QToolBar QToolButton#primary {{ background: {P.C['red']}; color: {P.C['bone_hi']
 QToolBar QToolButton#primary:hover {{ background: {P.C['red_hi']}; }}
 QToolBar QToolButton#primary:disabled {{ background: {P.C['raised']}; color: {P.C['dim']}; }}
 QTreeWidget {{ font-size: 9pt; }}
+QSplitter::handle {{ background: {P.C['room']}; border-left: 1px dotted {P.C['rule']}; }}
+QSplitter::handle:vertical {{ border-left: none; border-top: 1px dotted {P.C['rule']}; }}
+QSplitter::handle:hover {{ background: {P.C['amber']}; }}
 """
 
 
