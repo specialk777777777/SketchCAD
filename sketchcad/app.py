@@ -215,6 +215,7 @@ class Canvas(QGraphicsView):
         self.setTransformationAnchor(QGraphicsView.AnchorUnderMouse)
         self.setBackgroundBrush(QColor(P.C["glass"]))
         self.setFrameShape(QGraphicsView.NoFrame)
+        self.setViewportUpdateMode(QGraphicsView.FullViewportUpdate)   # the rulers sit on the viewport
         self.tool = "pan"
         self.view: View | None = None
         self.image_item: QGraphicsPixmapItem | None = None
@@ -233,6 +234,11 @@ class Canvas(QGraphicsView):
         self._handle_drag = None
         self.keep_zoom = False      # next show_view keeps the zoom and scroll (undo/redo)
         self.set_tool("pan")
+
+    def drawForeground(self, painter, rect):
+        super().drawForeground(painter, rect)
+        if self.image_item is not None:
+            P.draw_rulers(painter, self.viewport().rect(), self.mapToScene, unit="px")
 
     # tools
     def set_tool(self, tool: str):
@@ -1250,6 +1256,13 @@ class MainWindow(QMainWindow):
         b.setToolTip("Build only up to the selected step (steps after it are left out)")
         b.clicked.connect(self.build_to_here)
         ll.addWidget(b)
+        ll.addSpacing(6)
+        ll.addWidget(P.Knurl())
+        ll.addWidget(P.section("Journal", "Журнал"))
+        self.journal = P.Journal()
+        self.journal.setMinimumHeight(110)
+        self.journal.setToolTip("What SketchCAD did this session, newest last")
+        ll.addWidget(self.journal)
         left.setMaximumWidth(300)
 
         self.canvas = Canvas()
@@ -1273,6 +1286,8 @@ class MainWindow(QMainWindow):
         split.setSizes([250, 850, 340])
         self.setCentralWidget(split)
         self._build_toolbar()
+        self.statusBar().messageChanged.connect(lambda t: self.journal.add(t, P.journal_state(t)))
+        P.Grain(split)
 
         self.outline_timer = QTimer(self, singleShot=True, interval=250)
         self.outline_timer.timeout.connect(self.refresh_outline)
@@ -1291,10 +1306,9 @@ class MainWindow(QMainWindow):
         tb = QToolBar("Main")
         tb.setMovable(False)
         self.addToolBar(tb)
-        brand = QLabel()
-        brand.setPixmap(P.insignia_pixmap(22))
-        brand.setContentsMargins(6, 0, 6, 0)
-        tb.addWidget(brand)
+        self.home_menu = QMenu(self)
+        self.home_menu.aboutToShow.connect(self._fill_home)
+        tb.addWidget(P.home_button(self, 40, menu=self.home_menu))
         name = QLabel("SKETCHCAD")
         name.setObjectName("brand")
         name.setContentsMargins(0, 0, 12, 0)
@@ -1344,9 +1358,11 @@ class MainWindow(QMainWindow):
         grp = QActionGroup(self)
         self.tool_actions = {}
         tb2 = QToolBar("Tools")
+        tb2.setObjectName("rail")
         tb2.setMovable(False)
-        self.addToolBarBreak()
-        self.addToolBar(tb2)
+        tb2.setOrientation(Qt.Vertical)
+        tb2.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        self.addToolBar(Qt.LeftToolBarArea, tb2)
         for key, text, sc, tip in (
                 ("pan", "Pan / zoom", "1", "Drag to pan, wheel to zoom"),
                 ("dimension", "Dimension", "2", "Drag between two points, then type the size. Shift = snap straight."),
@@ -1365,7 +1381,7 @@ class MainWindow(QMainWindow):
                  "the same area, so it lines up with its main view"),
                 ("relief", "Place depth map", "D", "Move the selected depth map: drag to move, Shift+wheel to "
                  "resize, Ctrl+wheel to turn (Ctrl+Shift = 5° steps)")):
-            a = QAction(text, self, checkable=True)
+            a = QAction(P.with_key(text, sc), self, checkable=True)
             a.setShortcut(QKeySequence(sc))
             a.setToolTip(f"{tip}  [{sc}]")
             a.triggered.connect(lambda _=False, k=key: self.canvas.set_tool(k))
@@ -2002,6 +2018,19 @@ class MainWindow(QMainWindow):
         path = os.path.abspath(path)
         r = [p for p in self._recent() if p != path]
         _qsettings().setValue("recent", [path] + r[:9])
+
+    def _fill_home(self):
+        """The Petrel logo's menu: start something, or pick up a recent project."""
+        m = self.home_menu
+        m.clear()
+        m.addAction("Add images…", self.add_images)
+        m.addAction("Open project…", self.open_dialog)
+        m.addSeparator()
+        recent = [p for p in self._recent() if os.path.exists(p)]
+        for p in recent:
+            m.addAction(os.path.basename(p), lambda p=p: self.open_project(p)).setToolTip(p)
+        if not recent:
+            m.addAction("No recent projects").setEnabled(False)
 
     def _fill_recent(self):
         self.recent_menu.clear()
