@@ -130,7 +130,8 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
 
 A depth map is a grayscale image where white is high and black is low (for example from
 [depthmapper](https://github.com/specialk777777777/depthmapper)). It goes on a front, side or top
-view and is projected straight along that view's direction onto the model.
+view and is projected straight along that view's direction onto the model, or wrapped around a
+band (see below).
 
 1. Select the drawing, then **Add depth map…** in the *Depth maps* box. It is laid over the
    drawing as a coloured overlay (blue = low, yellow = high), centred and sized to the outline.
@@ -163,6 +164,33 @@ moving a depth map never rebuilds a step's body, only the relief.
 The model with relief is a fine triangle mesh, so **STL export carries the relief**. STEP holds
 the smooth model without it (a CAD solid can't hold millions of tiny facets usefully).
 `python examples/make_filigree_signet.py examples/filigree` makes the example above.
+
+#### Wrapping around a band, openwork and following the surface
+
+![A vine wrapped ten times around a band with an inscription inside, the same vine as openwork, and the wrap settings](docs/wrap_demo.png)
+
+**Mapping ▸ Wrap around the band** puts a depth map around a ring instead of straight down.
+Place it on a drawing that shows the band from the side (the ring's axis lies in the picture).
+Across the axis, distance from the axis becomes distance around the band, so a map placed on
+the middle of the band lands on the side facing you, and anything wider runs on around the
+back. Heights go out along the radius, so a pattern keeps its height all the way round.
+- **Band axis**: Auto finds the finger hole; pick X, Y or Z to override it.
+- **Repeat around**: N copies all the way round, stretched or squeezed around just enough to
+  meet without a seam (the build notes by how much if it is over 2%). Off places it once.
+- **Inside of the band**: raise or engrave on the inside (an inscription), turned so it reads
+  the right way round from within.
+
+**Cut through below** (openwork): where the map is darker than this value, the material is cut
+right through to the other side (for a band: from the outside to the finger hole; for a straight
+projection: through to where that layer of material ends, not into a shank behind it). Hole
+walls follow the pattern's outline smoothly. If the cut frees a part of the pattern that nothing
+holds, the build warns. Works with both mappings.
+
+**Push along the surface**: raise and sink along the surface's own normal instead of straight
+along the projection, so a pattern on a domed signet face or the shoulders of a comfort-fit band
+keeps its full height on the slopes. Works with both mappings.
+
+`python examples/make_wrapped_band.py examples/wrapped` makes both bands above.
 
 ### How views are oriented
 

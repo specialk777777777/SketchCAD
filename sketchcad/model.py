@@ -85,12 +85,18 @@ class Dimension:
         return f"{pre}{self.value:g}{post}" + (f"  {self.label}" if self.label else "")
 
 
+RELIEF_MAPPINGS = ("project", "wrap")
+
+
 @dataclass
 class Relief:
-    """A depth map laid over a drawing and projected straight onto the model along that
-    drawing's viewing direction. White is high: the surface moves by
-    offset + height * brightness (mm), so with offset 0 black stays on the surface and white
-    rises by `height`; a negative offset sinks the dark parts in (engraving)."""
+    """A depth map laid over a drawing and put onto the model. White is high: the surface moves
+    by offset + height * brightness (mm), so with offset 0 black stays on the surface and white
+    rises by `height`; a negative offset sinks the dark parts in (engraving).
+
+    mapping "project": straight along the drawing's viewing direction. "wrap": around a band
+    whose axis lies in the drawing; distance across the drawing becomes distance around the
+    band, and heights go along the radius."""
     image_path: str
     x: float = 0.0            # centre of the depth map on the drawing (drawing pixels)
     y: float = 0.0
@@ -101,7 +107,12 @@ class Relief:
     invert: bool = False      # treat dark as high
     blur: float = 0.0         # depth-map pixels of smoothing
     resolution: float = 0.03  # mm between relief samples
-    from_back: bool = False   # project onto the far side instead
+    from_back: bool = False   # project onto the far side instead (wrap: the inside of the band)
+    mapping: str = "project"  # see RELIEF_MAPPINGS
+    wrap_axis: str = "auto"   # wrap: "auto" (the finger hole's axis) or "X" / "Y" / "Z"
+    repeat: int = 0           # wrap: 0 = as placed; N = N copies all the way around, fitted exactly
+    along_normal: bool = False  # push heights out along the surface normal, not the projection line
+    pierce: float = 0.0       # 0 = off; where the map is darker than this (0..1), cut right through
     # "final": onto the finished model, after every step is merged (and edges rounded);
     # "step": right after its own step, so later steps (cuts, add-ons) act on the relief.
     stage: str = "final"

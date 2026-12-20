@@ -1642,6 +1642,35 @@ class MainWindow(QMainWindow):
         self.r_res = dsp(0.005, 1, 3, 0.005, " mm", "Spacing of relief samples. Smaller = finer and slower.")
         self.r_invert = QCheckBox("Invert (dark = high)")
         self.r_back = QCheckBox("Project onto the far side")
+        self.r_mapping = QComboBox()
+        self.r_mapping.addItems(["Straight along this view", "Wrap around the band"])
+        self.r_mapping.setToolTip(
+            "Straight: projected along this drawing's viewing direction.\n"
+            "Wrap: wrapped around a band whose axis lies in this drawing (a ring seen from the side). "
+            "Distance from the axis across the picture becomes distance around the band, so the map "
+            "sits on the side facing you and anything wider runs on around the back. Heights go out "
+            "along the radius.")
+        self.r_mapping.currentIndexChanged.connect(self.on_relief_props)
+        self.r_axis = QComboBox()
+        self.r_axis.addItems(["Auto", "X", "Y", "Z"])
+        self.r_axis.setToolTip("The band's axis. Auto finds the finger hole.")
+        self.r_axis.currentIndexChanged.connect(self.on_relief_props)
+        self.r_repeat = QSpinBox()
+        self.r_repeat.setRange(0, 360)
+        self.r_repeat.setSpecialValueText("off (as placed)")
+        self.r_repeat.setSuffix(" copies")
+        self.r_repeat.setToolTip("Repeat the map this many times all the way around, stretched or squeezed "
+                                 "around just enough to meet itself without a seam. Off = only where it is "
+                                 "placed.")
+        self.r_repeat.setKeyboardTracking(False)
+        self.r_repeat.valueChanged.connect(self.on_relief_props)
+        self.r_normal = QCheckBox("Push along the surface")
+        self.r_normal.setToolTip("Raise and sink along the surface's own normal instead of straight along "
+                                 "the projection, so the pattern keeps its full height on slopes (a domed "
+                                 "signet face, the shoulders of a comfort-fit band).")
+        self.r_pierce = dsp(0, 1, 2, 0.05, "", "Openwork: where the map is darker than this (0 = black, 1 = "
+                            "white), cut right through the material underneath. Off at 0.")
+        self.r_pierce.setSpecialValueText("off")
         self.r_enabled = QCheckBox("Use in model")
         self.r_stage = QComboBox()
         self.r_stage.addItems(["finished model", "its own step"])
@@ -1649,7 +1678,7 @@ class MainWindow(QMainWindow):
                                 "(and edge rounding).\nIts own step: applied right after this drawing's step, "
                                 "so later steps (a stone seat cut, an add-on) act on the relief.")
         self.r_stage.currentIndexChanged.connect(self.on_relief_props)
-        for cb in (self.r_invert, self.r_back, self.r_enabled):
+        for cb in (self.r_invert, self.r_back, self.r_enabled, self.r_normal):
             cb.toggled.connect(self.on_relief_props)
         self.r_place_widgets = (self.r_x, self.r_y, self.r_scale, self.r_rot, self.r_fit)
         xy = QHBoxLayout()
@@ -1664,11 +1693,20 @@ class MainWindow(QMainWindow):
         pr.addWidget(self.r_fit)
         pr.addWidget(self.r_apply)
         f.addRow(pr)
+        f.addRow("Mapping", self.r_mapping)
+        self.r_wrap_rows = QWidget()
+        wf = QFormLayout(self.r_wrap_rows)
+        wf.setContentsMargins(0, 0, 0, 0)
+        wf.addRow("Band axis", self.r_axis)
+        wf.addRow("Repeat around", self.r_repeat)
+        f.addRow(self.r_wrap_rows)
         f.addRow("Height (black→white)", self.r_height)
         f.addRow("Base plane height", self.r_offset)
         f.addRow("Smooth", self.r_blur)
         f.addRow("Detail", self.r_res)
+        f.addRow("Cut through below", self.r_pierce)
         f.addRow(self.r_invert)
+        f.addRow(self.r_normal)
         f.addRow("Apply to", self.r_stage)
         f.addRow(self.r_back)
         f.addRow(self.r_enabled)
@@ -1706,7 +1744,8 @@ class MainWindow(QMainWindow):
 
     def _relief_widgets(self):
         return (self.r_x, self.r_y, self.r_scale, self.r_rot, self.r_opacity, self.r_height, self.r_offset,
-                self.r_blur, self.r_res, self.r_invert, self.r_back, self.r_enabled, self.r_stage)
+                self.r_blur, self.r_res, self.r_invert, self.r_back, self.r_enabled, self.r_stage,
+                self.r_mapping, self.r_axis, self.r_repeat, self.r_normal, self.r_pierce)
 
     def _show_relief(self):
         r = self.current_relief
@@ -1729,6 +1768,13 @@ class MainWindow(QMainWindow):
             self.r_back.setChecked(r.from_back)
             self.r_stage.setCurrentIndex(1 if r.stage == "step" else 0)
             self.r_enabled.setChecked(r.enabled)
+            self.r_mapping.setCurrentIndex(1 if r.mapping == "wrap" else 0)
+            self.r_axis.setCurrentText((r.wrap_axis or "auto").upper() if r.wrap_axis in ("X", "Y", "Z")
+                                       else "Auto")
+            self.r_repeat.setValue(int(r.repeat))
+            self.r_normal.setChecked(r.along_normal)
+            self.r_pierce.setValue(r.pierce)
+            self._relief_mapping_ui(r)
             for wd in ws:
                 wd.blockSignals(False)
             for wd in self.r_place_widgets:
@@ -1740,6 +1786,17 @@ class MainWindow(QMainWindow):
             self._update_relief_size()
         self.canvas.draw_reliefs()
 
+    def _relief_mapping_ui(self, r: Relief):
+        wrap = r.mapping == "wrap"
+        self.r_wrap_rows.setVisible(wrap)
+        self.r_back.setText("Inside of the band" if wrap else "Project onto the far side")
+        self.r_back.setToolTip("Engrave or raise on the inside of the band (an inscription), read the right "
+                               "way round from within." if wrap else
+                               "Project onto the side facing away from this view.")
+        self.r_apply.setToolTip("Lock the placement: the build wraps the depth map around the band" if wrap else
+                                "Lock the placement: the build projects the depth map straight down onto "
+                                "the model along this drawing's viewing direction")
+
     def _update_relief_size(self):
         r, v = self.current_relief, self.current
         if r is None or v is None:
@@ -1750,8 +1807,9 @@ class MainWindow(QMainWindow):
             self.r_size.setText("Can't read this depth map.")
             return
         k = self._approx_mm_per_px(v) * r.scale
+        around = f", {r.repeat} copies around" if r.mapping == "wrap" and r.repeat else ""
         self.r_size.setText(f"≈ {pm.width() * k:.2f} × {pm.height() * k:.2f} mm on the model, "
-                            f"{r.resolution * 1000:.0f} µm detail")
+                            f"{r.resolution * 1000:.0f} µm detail{around}")
 
     def on_relief_props(self, *_):
         r = self.current_relief
@@ -1765,6 +1823,12 @@ class MainWindow(QMainWindow):
         r.stage = "step" if self.r_stage.currentIndex() == 1 else "final"
         r.invert, r.from_back, r.enabled = (self.r_invert.isChecked(), self.r_back.isChecked(),
                                             self.r_enabled.isChecked())
+        r.mapping = "wrap" if self.r_mapping.currentIndex() == 1 else "project"
+        r.wrap_axis = "auto" if self.r_axis.currentIndex() == 0 else self.r_axis.currentText()
+        r.repeat = self.r_repeat.value()
+        r.along_normal = self.r_normal.isChecked()
+        r.pierce = self.r_pierce.value()
+        self._relief_mapping_ui(r)
         it = self.r_list.currentItem()
         if it:
             it.setText(self._relief_text(r))

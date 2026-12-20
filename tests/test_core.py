@@ -351,3 +351,92 @@ def test_project_snapshot_roundtrip(tmp_path):
     q = Project.from_json(snap, path=p.path)
     assert q.views[0].image_path == v.image_path and q.views[0].symmetry == "left-right"
     assert q.views[0].dimensions[0].value == 5.0 and q.path == p.path
+
+
+def test_grid_mesh_closes_around_a_band():
+    """A slab wrapped all the way around (periodic) is one closed solid: a tube segment."""
+    from sketchcad.relief import grid_mesh, mesh_volume, to_manifold
+    nu, nv = 90, 5
+    t = np.linspace(0, 2 * math.pi, nu, endpoint=False)
+    z = np.linspace(0, 2, nv)
+    T, Z = np.meshgrid(t, z)
+    ring = lambda r: np.stack([r * np.cos(T), r * np.sin(T), Z], -1)
+    cells = np.ones((nv - 1, nu), bool)
+    v, f = grid_mesh(cells, ring(10.0), ring(9.0), periodic=True)
+    man = to_manifold(v, f)
+    exact = 2 * nu / 2 * math.sin(2 * math.pi / nu) * (10 ** 2 - 9 ** 2)   # polygon areas x height
+    assert man.volume() == pytest.approx(exact, rel=1e-6)
+    assert mesh_volume(v, f) == pytest.approx(exact, rel=1e-6)
+    assert man.genus() == 1
+
+
+@pytest.fixture(scope="module")
+def wrapped(tmp_path_factory):
+    d = tmp_path_factory.mktemp("wrapped")
+    subprocess.check_call([sys.executable, os.path.join(ROOT, "examples", "make_wrapped_band.py"), str(d)])
+    return d
+
+
+def test_depth_map_wrapped_around_a_band(wrapped):
+    """The vine goes all the way round the outside (10 seamless copies, 0.3 mm proud along the
+    radius) and the inscription is engraved into the inside, on one side only."""
+    from sketchcad.geometry import build_report, volume
+    from sketchcad.relief import mesh_volume
+    p = Project.load(str(wrapped / "wrapped_band.sketchcad.json"))
+    res = build_report(p)
+    assert not res.warnings
+    v, f = res.relief_mesh
+    r = np.hypot(v[:, 0], v[:, 2])
+    th = np.arctan2(v[:, 2], v[:, 0])
+    proud = r > 10.6
+    counts, _ = np.histogram(th[proud], bins=20, range=(-math.pi, math.pi))
+    assert counts.min() > 0.5 * counts.mean()                   # all the way round, evenly
+    assert r.max() == pytest.approx(10.5 + 0.3, abs=0.1)
+    assert np.abs(v[proud, 1]).max() < 1.9                      # stays on the band
+    engraved = (r > 8.56) & (r < 8.66)                          # 0.12 mm into the 8.5 mm bore
+    counts, _ = np.histogram(th[engraved], bins=8, range=(-math.pi, math.pi))
+    assert counts.max() > 3 * np.median(counts)                 # one side, not all round
+    assert mesh_volume(v, f) > volume(res.shape) + 3
+
+    # The same vine at three copies instead of ten is stretched to fit, and says so.
+    side = next(x for x in p.views if x.reliefs)
+    side.reliefs[0].repeat = 3
+    assert any("stretched" in w for w in build_report(p).warnings)
+
+
+def test_openwork_cuts_through_and_stays_one_piece(wrapped):
+    from sketchcad.geometry import build_report, volume
+    from sketchcad.relief import mesh_volume, to_manifold
+    p = Project.load(str(wrapped / "openwork_band.sketchcad.json"))
+    res = build_report(p)
+    assert not res.warnings
+    v, f = res.relief_mesh
+    assert 0.2 < mesh_volume(v, f) / volume(res.shape) < 0.4
+    assert len(to_manifold(v, f).decompose()) == 1
+    # Through: looking down the middle of the band from above, light gets through somewhere.
+    r = np.hypot(v[:, 0], v[:, 2])
+    assert r.min() == pytest.approx(8.5, abs=0.05) and r.max() == pytest.approx(10.8, abs=0.1)
+
+
+def test_depth_map_along_the_surface_normal(ring, tmp_path):
+    """On the round outside of a band seen from above, a plain projection lifts a sloped spot
+    by height * cos(slope); pushed along the normal it rises the full height everywhere."""
+    from sketchcad.geometry import build_report
+    from sketchcad.model import Relief
+    d = tmp_path / "ring"
+    subprocess.check_call([sys.executable, os.path.join(ROOT, "examples", "make_ring_example.py"), str(d)])
+    cv2.imwrite(str(tmp_path / "white.png"), np.full((40, 40), 255, np.uint8))
+    p = Project.load(str(d / "ring.sketchcad.json"))
+    top = next(v for v in p.views if v.kind == "top")
+    top.reliefs.append(Relief(str(tmp_path / "white.png"), x=450, y=450, scale=12, height=0.3,
+                              resolution=0.05, applied=True))
+    out = {}
+    for normal in (False, True):
+        top.reliefs[0].along_normal = normal
+        v, _ = build_report(p).relief_mesh
+        r = np.hypot(v[:, 0], v[:, 2])
+        ang = np.degrees(np.arctan2(np.abs(v[:, 0]), v[:, 2]))   # 0 = straight up
+        rmax = lambda a: r[(np.abs(v[:, 1]) < 0.3) & (np.abs(ang - a) < 2)].max()
+        out[normal] = rmax(40) - rmax(0)   # the band is round here, so only the relief differs
+    assert out[False] == pytest.approx(-0.3 * (1 - math.cos(math.radians(40))), abs=0.02)
+    assert out[True] == pytest.approx(0.0, abs=0.02)
