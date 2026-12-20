@@ -101,6 +101,16 @@ def check(project: Project) -> list[Issue]:
         sv = geometry_views(project, st) if st.enabled else []
         if not sv:
             continue
+        missing = [v.name or v.kind for v in sv if not v.origin]
+        where = f" in step '{st.name}'" if len(project.steps) > 1 else ""
+        if missing and len(missing) < len(sv):
+            issues.append(Issue("warning", None, f"Some drawings{where} have an origin and some don't "
+                                f"({', '.join(missing)}). Those are centred on their outline instead, so "
+                                "they can land in the wrong place. Mark the origin on each (Model ▸ Set "
+                                "origins)."))
+        elif missing and len(project.steps) > 1:
+            issues.append(Issue("info", None, f"No drawing{where} has an origin, so its body is centred on "
+                                "its outline. Mark the origins so the steps line up (Model ▸ Set origins)."))
         s3d = any(v.effective_section_mode() in ("revolve", "loft") and v.axis for v in sv)
         sn = {v.frame()[2] for v in sv if v.effective_section_mode() == "extrude"}
         if not s3d and len(sn) < 2:
@@ -196,15 +206,32 @@ def check(project: Project) -> list[Issue]:
                 issues.append(Issue("warning", None, "Two around-axis sections sit at the same angle. "
                                     "Check their section lines or stations."))
         ext: dict[str, list] = {}
+        span: dict[str, list] = {}
         for pv in preps:
             if pv.mode != "extrude":
                 continue
             hs, vs, _, _ = _dim_intervals(pv.view, pv.shape_px, project)
             pts = np.concatenate([o for o, _ in pv.outlines_mm])
             for col, iv in ((0, hs), (1, vs)):
+                ax = pv.frame[col]
+                span.setdefault(ax, []).append((pv.label, float(pts[:, col].min()), float(pts[:, col].max())))
                 if iv:
-                    ax = pv.frame[col]
                     ext.setdefault(ax, []).append((pv.label, float(np.ptp(pts[:, col]))))
+        # Where each view puts the outline along a shared axis, measured from its origin. Views that
+        # agree on the size but not the place have origins that don't mark the same point.
+        for ax, lst in span.items():
+            for i in range(len(lst)):
+                for j in range(i + 1, len(lst)):
+                    (na, a0, a1), (nb, b0, b1) = lst[i], lst[j]
+                    size = max(a1 - a0, b1 - b0, 1e-6)
+                    if abs((a1 - a0) - (b1 - b0)) > 0.04 * size:
+                        continue        # a size disagreement: reported below
+                    shift = ((a0 + a1) - (b0 + b1)) / 2
+                    if abs(shift) > max(0.05, 0.02 * size):
+                        issues.append(Issue("warning", None, f"{na} and {nb} place the outline "
+                                            f"{abs(shift):.2f} mm apart along the {AXIS_NAME[ax]} "
+                                            f"({a0:+.2f}…{a1:+.2f} vs {b0:+.2f}…{b1:+.2f} mm from the "
+                                            "origin). Check that the Origin marks the same point on both."))
         for ax, lst in ext.items():
             if len(lst) < 2:
                 continue
