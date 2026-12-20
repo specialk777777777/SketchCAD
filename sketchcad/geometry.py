@@ -31,7 +31,7 @@ import cadquery as cq
 from .curves import Segment, fit_outline, resample_closed, signed_area
 from .model import Dimension, Project, Step, View
 from .scaling import AxisMap, solve_axis
-from .silhouette import Outline, filled_mask, outlines, view_ink
+from .silhouette import Outline, filled_mask, outlines, symmetrize, view_ink
 
 AXIS_VEC = {"X": np.array([1.0, 0, 0]), "Y": np.array([0, 1.0, 0]), "Z": np.array([0, 0, 1.0])}
 GEOMETRY_KINDS = ("front", "side", "top", "section")
@@ -255,6 +255,8 @@ def _view_mask(v: View, gray: np.ndarray, project: Project | None, keep_both_sid
         return ink
 
     mask = filled_mask(v, gray, splice if details else None)
+    if v.symmetry != "none":
+        mask = symmetrize(mask, v.symmetry, tuple(v.origin) if v.origin else None)
     rev = None
     if v.kind == "section" and v.axis and not keep_both_sides:
         x1, y1, x2, y2 = v.axis

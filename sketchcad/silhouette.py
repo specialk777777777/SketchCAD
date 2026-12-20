@@ -96,6 +96,31 @@ def filled_mask(view: View, gray: np.ndarray | None = None, splice=None) -> np.n
     return fill_ink(view, ink, gray.shape)
 
 
+def symmetrize(mask: np.ndarray, mode: str, centre: tuple[float, float] | None = None) -> np.ndarray:
+    """Make a filled mask mirror-symmetric. Both halves count equally: the signed distance to the
+    edge is averaged with its mirror image, so wobble on either side cancels instead of one side
+    simply being copied. mode: left-right (mirror line upright), top-bottom (level) or both.
+    centre: (x, y) the mirror lines go through; default the middle of the outline."""
+    if mode not in ("left-right", "top-bottom", "both") or not mask.any():
+        return mask
+    if centre is None:
+        ys, xs = np.nonzero(mask)
+        centre = ((xs.min() + xs.max()) / 2.0, (ys.min() + ys.max()) / 2.0)
+    h, w = mask.shape
+    m = (mask > 0).astype(np.uint8)
+    inside = cv2.distanceTransform(m, cv2.DIST_L2, 5)
+    outside = cv2.distanceTransform(1 - m, cv2.DIST_L2, 5)
+    sd = (inside - outside).astype(np.float32)
+    far = -float(h + w)
+    if mode in ("left-right", "both"):
+        M = np.float32([[-1, 0, 2 * centre[0]], [0, 1, 0]])
+        sd = 0.5 * (sd + cv2.warpAffine(sd, M, (w, h), flags=cv2.INTER_LINEAR, borderValue=far))
+    if mode in ("top-bottom", "both"):
+        M = np.float32([[1, 0, 0], [0, -1, 2 * centre[1]]])
+        sd = 0.5 * (sd + cv2.warpAffine(sd, M, (w, h), flags=cv2.INTER_LINEAR, borderValue=far))
+    return np.where(sd > 0, 255, 0).astype(np.uint8)
+
+
 def fill_even_odd(ink: np.ndarray, holes: bool = True) -> np.ndarray:
     h, w = ink.shape
     # Pad so the outside paper is one connected region touching the border.

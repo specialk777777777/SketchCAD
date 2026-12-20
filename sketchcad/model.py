@@ -32,6 +32,10 @@ SECTION_MODES = ("auto", "extrude", "revolve", "loft")
 #   smooth   one smooth closed spline (corners get rounded)
 #   lines    straight segments only (follows the pixels most literally)
 FIT_MODES = ("corners", "smooth", "lines")
+# Mirror symmetry for a hand drawing: the two halves are averaged so hand wobble cancels and the
+# outline comes out exactly symmetric. The mirror line goes through the drawing's origin if one is
+# marked, otherwise through the middle of the outline.
+SYMMETRY_MODES = ("none", "left-right", "top-bottom", "both")
 # How profiles are blended between loft stations.
 BLEND_MODES = ("catmull-rom", "smoothstep", "linear")
 # How a step combines with the model built so far.
@@ -129,6 +133,7 @@ class View:
     smoothing: int = 3          # 0..10: how much hand wobble to iron out
     corner_angle: float = 35.0  # degrees of turn that count as a deliberate corner
     snap: bool = True           # near-straight runs become exact lines, near-round loops exact circles/ellipses
+    symmetry: str = "none"      # see SYMMETRY_MODES
     section_mode: str = "auto"  # see SECTION_MODES
     station: float = 0.0        # loft position: degrees around the axis, or mm along the normal
     follow_path: bool = True    # around-axis sections: follow the front view's inner outline
@@ -223,11 +228,23 @@ class Project:
         with open(path, "w") as f:
             json.dump(self.to_json(), f, indent=2)
 
+    def snapshot(self) -> dict:
+        """The project as plain data with absolute image paths (for undo)."""
+        path, self.path = self.path, None
+        try:
+            return self.to_json()
+        finally:
+            self.path = path
+
     @classmethod
     def load(cls, path: str) -> "Project":
         with open(path) as f:
             data = json.load(f)
-        base = os.path.dirname(os.path.abspath(path))
+        return cls.from_json(data, os.path.dirname(os.path.abspath(path)), path)
+
+    @classmethod
+    def from_json(cls, data: dict, base: str | None = None, path: str | None = None) -> "Project":
+        base = base or os.getcwd()
         views = []
         known = set(View.__dataclass_fields__)
         for vd in data.get("views", []):
