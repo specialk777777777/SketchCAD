@@ -82,20 +82,15 @@ def _height_image(r: Relief):
 # ----------------------------------------------------------------------------- meshes
 def shape_mesh(shape, tolerance: float):
     """B-rep -> (verts, faces) with shared vertices, ready to become a manifold."""
-    verts, tris = shape.tessellate(tolerance, 0.15)
+    # A fine angular tolerance too: the relief sits on this mesh, so its facets would show
+    # through as flat patches on a curved surface.
+    verts, tris = shape.tessellate(tolerance, 0.05)
     v = np.array([p.toTuple() for p in verts], float)
     f = np.array(tris, np.int64)
     return weld(v, f)
 
 
-def weld(v: np.ndarray, f: np.ndarray, tol: float = 1e-6):
-    key = np.round(v / tol).astype(np.int64)
-    _, first, inv = np.unique(key, axis=0, return_index=True, return_inverse=True)
-    inv = inv.reshape(-1)
-    nv = v[first]
-    nf = inv[f]
-    keep = (nf[:, 0] != nf[:, 1]) & (nf[:, 1] != nf[:, 2]) & (nf[:, 0] != nf[:, 2])
-    return nv, nf[keep]
+from .meshutil import weld  # noqa: E402  (kept here for older imports)
 
 
 def to_manifold(v: np.ndarray, f: np.ndarray):
@@ -320,7 +315,8 @@ def _apply_one(man, pl: ReliefPlan, warnings: list[str]):
     dy = inv[1, 0] * x + inv[1, 1] * y + inv[1, 2]
     mx = dx.reshape(nv, nu).astype(np.float32)
     my = dy.reshape(nv, nu).astype(np.float32)
-    gs = cv2.remap(g, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    # Bicubic: smooth slopes between depth-map pixels instead of little linear ramps.
+    gs = np.clip(cv2.remap(g, mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE), 0, 1)
     inside = np.ones_like(g) if alpha is None else alpha
     wgt = cv2.remap(inside.astype(np.float32), mx, my, cv2.INTER_LINEAR,
                     borderMode=cv2.BORDER_CONSTANT, borderValue=0)

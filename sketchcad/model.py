@@ -128,6 +128,7 @@ class View:
     fit: str = "corners"        # see FIT_MODES
     smoothing: int = 3          # 0..10: how much hand wobble to iron out
     corner_angle: float = 35.0  # degrees of turn that count as a deliberate corner
+    snap: bool = True           # near-straight runs become exact lines, near-round loops exact circles/ellipses
     section_mode: str = "auto"  # see SECTION_MODES
     station: float = 0.0        # loft position: degrees around the axis, or mm along the normal
     follow_path: bool = True    # around-axis sections: follow the front view's inner outline
