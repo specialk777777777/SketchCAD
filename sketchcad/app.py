@@ -13,7 +13,7 @@ import traceback
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QIcon, QImage, QKeySequence,
                            QPainterPath, QPen, QPixmap, QShortcut, QTransform)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QInputDialog,
                                QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
-from .model import (BLEND_MODES, FIT_MODES, SECTION_MODES, SECTION_PLANES, STEP_OPS, SYMMETRY_MODES,
+from .model import (BLEND_MODES, FIT_MODES, RAIL_FITS, REPEAT_MODES, SECTION_MODES, SECTION_PLANES, STEP_OPS, SYMMETRY_MODES,
                     VIEW_KINDS,
                     Dimension, Project, Relief, Settings, Step, View)
 from .curves import fit_outline
@@ -52,6 +52,12 @@ KIND_HELP = {
                "station of a blend between several sections (around the axis: station = angle, "
                "clockwise from 12 o'clock in the front view; no axis: station = mm along the "
                "plane's normal); 'extrude' pushes it straight through.",
+    "path": "Path: one line drawn in the chosen plane (open, or closed like a ring's circumference), "
+            "traced along the middle of the stroke. Sections set to 'sweep' are carried along it: "
+            "their origin rides on the line, their top points away from it (outward on a closed path). "
+            "Several profiles blend along the path; place each with a Section line on the path. "
+            "Draw it as two lines (rails) and the profile is fitted between them: its bottom on one, "
+            "its top on the other.",
     "detail": "Detail view: kept with the project for reference, not used for geometry yet.",
     "reference": "Reference image: not used for geometry.",
 }
@@ -1003,6 +1009,8 @@ class Preview3D(QWidget):
             if state is not None:
                 sp.restoreState(state)
         self.mesh_item = None
+        self._highlight = None
+        self._corners = None
         self.grid = None
         self.axes = None
         show = _qsettings().value("preview/light_panel", "true") in (True, "true")
@@ -1148,6 +1156,8 @@ class Preview3D(QWidget):
         self._apply_background()
         if self.mesh_item is not None:
             self.mesh_item.setColor((*lt.colour, 1.0))
+            if self._highlight is not None:
+                self.set_highlight(self._highlight)
         self._update_info()
         self._lighting_changed()
 
@@ -1230,6 +1240,23 @@ class Preview3D(QWidget):
             text += f"\nWeight in {self.lighting.metal}: about {weight_grams(self._volume, self.lighting.metal):.2f} g"
         self.info.setText(text)
 
+    def set_highlight(self, report):
+        """Mark the thin areas a print check found (red), or clear the marks (None)."""
+        self._highlight = report
+        if self.gl is None or self.mesh_item is None or self._corners is None:
+            return
+        cv, cn, md = self._corners
+        if report is None:
+            md._vertexColors = None
+            md._vertexColorsIndexedByFaces = None
+        else:
+            # The shader reads alpha < 1 as "flagged" and paints it warning red in every look.
+            cols = np.tile(np.array([*self.lighting.colour, 1.0], np.float32), (len(cv), 1))
+            cols[report.sample(cv, cn)] = (0.95, 0.12, 0.08, 0.5)
+            md.setVertexColors(cols)
+        self.mesh_item.meshDataChanged()
+        self.mesh_item.update()
+
     def show_mesh(self, verts: np.ndarray, faces: np.ndarray, size_text: str, volume: float | None = None):
         self._size_text, self._volume = size_text, volume
         self._update_info()
@@ -1243,6 +1270,8 @@ class Preview3D(QWidget):
         cv, cf, cn = shaded(verts, faces)
         md = gl.MeshData(vertexes=(cv - c).astype(np.float32), faces=cf)
         md._vertexNormals = cn.astype(np.float32)     # smooth shading, creases kept sharp
+        self._corners = (cv, cn, md)
+        self._highlight = None
         self.mesh_item = gl.GLMeshItem(meshdata=md, smooth=True, shader=_metal_shader(),
                                        color=(*self.lighting.colour, 1.0), drawEdges=False)
         self.gl.addItem(self.mesh_item)
@@ -1331,7 +1360,12 @@ def _metal_shader():
                         c = v_color.rgb * (amb + 0.5 * keyS * dif + envS * sky * sky)
                             + vec3(1.0, 0.95, 0.85) * (keyS * k + rimS * rm);
                     }
-                    gl_FragColor = vec4(min(c * expo, vec3(1.0)), v_color.a);
+                    c = min(c * expo, vec3(1.0));
+                    if (v_color.a < 0.99) {                               // print check: too thin
+                        float l = dot(c, vec3(0.3, 0.5, 0.2));
+                        c = mix(vec3(0.95, 0.1, 0.06) * (0.35 + 0.9 * l), c, 0.15);
+                    }
+                    gl_FragColor = vec4(c, 1.0);
                 }
             """),
         ], uniforms={"u_p": Lighting().uniforms()})
@@ -1374,6 +1408,8 @@ class MainWindow(QMainWindow):
         self.project = Project()
         self.shape = None
         self.relief_mesh = None
+        self._pmesh = None
+        self._build_issues = []
         self.dirty = False
         self._thread = None
         self.resize(1400, 860)
@@ -1602,9 +1638,22 @@ class MainWindow(QMainWindow):
         self.build_action = act("Build 3D model", self.build_model, "Ctrl+B")
         tb.addAction(self.build_action)
         tb.widgetForAction(self.build_action).setObjectName("primary")
-        tb.addAction(act("Export STL", lambda: self.export("stl")))
-        tb.addAction(act("Export STEP", lambda: self.export("step")))
-        tb.addAction(act("Open in viewer", self.open_in_viewer, tip="Open the model in your default STL viewer"))
+        tb.addAction(act("Export…", lambda: self.export(None), "Ctrl+E",
+                         "Save the model as 3MF or STL (print-ready) or STEP (for other CAD programs)"))
+        tb.addAction(act("Print check", self.print_check, tip="Look for walls thinner than the minimum, loose pieces "
+                         "and holes in the mesh; thin areas turn red in the 3D view"))
+        self.send_action = act("Send to slicer", self.send_to_slicer, "Ctrl+P",
+                               "Write a print-ready file and open it in your slicer")
+        tb.addAction(self.send_action)
+        pm = self.menuBar().addMenu("&Print")
+        pm.addAction(act("Print settings…", self.print_settings, "Ctrl+Shift+P",
+                         "Which side faces up, casting shrinkage, minimum wall, slicer"))
+        pm.addAction(act("Print check", self.print_check, "Ctrl+Shift+K"))
+        pm.addAction(self.send_action)
+        pm.addSeparator()
+        for label, fmt in (("Export 3MF…", "3mf"), ("Export STL…", "stl"), ("Export STEP…", "step")):
+            pm.addAction(act(label, lambda _=False, f=fmt: self.export(f)))
+        pm.addAction(act("Open in viewer", self.open_in_viewer, tip="Open the print file in your default 3D viewer"))
 
     # ---- origin setup: the first step for every new drawing
     def _build_origin_banner(self) -> QWidget:
@@ -1778,6 +1827,88 @@ class MainWindow(QMainWindow):
         f.addRow(self.s_enabled)
         for ax, sp in zip("XYZ", self.s_off):
             f.addRow(f"Move {ax}", sp)
+        self.s_rot = []
+        for ax in "XYZ":
+            sp = QDoubleSpinBox()
+            sp.setRange(-360, 360)
+            sp.setDecimals(2)
+            sp.setSuffix("°")
+            sp.setToolTip(f"Turn this step's body about the {ax} axis through the origin (before Move)")
+            sp.valueChanged.connect(self.on_step_props)
+            self.s_rot.append(sp)
+            f.addRow(f"Turn about {ax}", sp)
+        self.s_repeat = QComboBox()
+        self.s_repeat.addItems(REPEAT_MODES)
+        self.s_repeat.setToolTip("Copies of this step's body:\n"
+                                 "around X/Y/Z: spread around that axis through the origin (prongs, halos, petals)\n"
+                                 "along path: each copy's origin placed along a path drawing (beads, links, motifs)")
+        self.s_copies = QSpinBox()
+        self.s_copies.setRange(1, 500)
+        self.s_copies.setToolTip("How many copies in all, the original included")
+        self.s_span = QDoubleSpinBox()
+        self.s_span.setRange(-360, 360)
+        self.s_span.setDecimals(1)
+        self.s_span.setSuffix("°")
+        self.s_span.setToolTip("360 = evenly all the way round. Less = spread over that angle, centred on\n"
+                               "where the body was drawn (e.g. 5 prongs over 120° across the top)")
+        self.s_path = QComboBox()
+        self.s_path.setToolTip("The path drawing the copies follow (a drawing of Kind 'path', any step)")
+        self.s_align = QCheckBox("Turn each copy with the path")
+        self.s_align.setToolTip("On: copies turn to follow the path, as the first one sits at its start.\n"
+                                "Off: every copy keeps the drawn orientation.")
+        for wd in (self.s_copies, self.s_span):
+            wd.valueChanged.connect(self.on_step_props)
+        for wd in (self.s_repeat, self.s_path):
+            wd.currentIndexChanged.connect(self.on_step_props)
+        self.s_align.toggled.connect(self.on_step_props)
+        f.addRow("Repeat", self.s_repeat)
+        f.addRow("Copies", self.s_copies)
+        f.addRow("Spread over", self.s_span)
+        f.addRow("Along path", self.s_path)
+        f.addRow(self.s_align)
+        self.s_alt = QDoubleSpinBox()
+        self.s_alt.setRange(-360, 360)
+        self.s_alt.setDecimals(1)
+        self.s_alt.setSuffix("°")
+        self.s_alt.setToolTip("Along a path: turn every other copy this much about the path (90° = chain links)")
+        self.s_spacing = QDoubleSpinBox()
+        self.s_spacing.setRange(0.01, 1000)
+        self.s_spacing.setDecimals(2)
+        self.s_spacing.setSuffix(" mm")
+        self.s_spacing.setToolTip("Rows: distance between copies (the row is centred on where it was drawn)")
+        self.s_round = QDoubleSpinBox()
+        self.s_round.setRange(0, 50)
+        self.s_round.setDecimals(2)
+        self.s_round.setSuffix(" mm")
+        self.s_round.setSpecialValueText("off")
+        self.s_round.setToolTip("Round every edge of this step's own body")
+        self.s_join = QDoubleSpinBox()
+        self.s_join.setRange(0, 50)
+        self.s_join.setDecimals(2)
+        self.s_join.setSuffix(" mm")
+        self.s_join.setSpecialValueText("off")
+        self.s_join.setToolTip("Round the seam where this step meets the model above it: a head blended into\n"
+                               "its shank, a soft-edged cut")
+        self.s_hollow = QDoubleSpinBox()
+        self.s_hollow.setRange(0, 50)
+        self.s_hollow.setDecimals(2)
+        self.s_hollow.setSuffix(" mm wall")
+        self.s_hollow.setSpecialValueText("solid")
+        self.s_hollow.setToolTip("Hollow this step's body to a wall this thick: cups, bezel seats, hollow beads,\n"
+                                 "lighter big pieces")
+        self.s_open = QComboBox()
+        from .finishing import HOLLOW_OPEN
+        self.s_open.addItems(HOLLOW_OPEN)
+        self.s_open.setToolTip("Which side of the hollow is open (closed: sealed inside; add a drain hole for casting)")
+        for wd in (self.s_alt, self.s_spacing, self.s_round, self.s_join, self.s_hollow):
+            wd.valueChanged.connect(self.on_step_props)
+        self.s_open.currentIndexChanged.connect(self.on_step_props)
+        f.addRow("Alternate turn", self.s_alt)
+        f.addRow("Row spacing", self.s_spacing)
+        f.addRow("Round its edges", self.s_round)
+        f.addRow("Round the join", self.s_join)
+        f.addRow("Hollow", self.s_hollow)
+        f.addRow("Open side", self.s_open)
         hint = QLabel("Each step's drawings make one body, which is added to, cut from or intersected with "
                       "the steps above it. Mark the model's centre with the Origin tool on each drawing so "
                       "steps line up; use Move only for a final nudge. Changing a step rebuilds only that "
@@ -1842,6 +1973,78 @@ class MainWindow(QMainWindow):
         self.f_station.setRange(-10000, 10000)
         self.f_station.setDecimals(2)
         self.f_station.valueChanged.connect(self.on_props)
+        self.f_twist = QDoubleSpinBox()
+        self.f_twist.setRange(-7200, 7200)
+        self.f_twist.setDecimals(1)
+        self.f_twist.setSuffix("°")
+        self.f_twist.setToolTip("Turn the swept profile this much from one end of the path to the other\n"
+                                "(a closed path: whole turns, 360° each). Twisted wire, rope effects.")
+        self.f_taper = QDoubleSpinBox()
+        self.f_taper.setRange(1, 1000)
+        self.f_taper.setDecimals(1)
+        self.f_taper.setSuffix(" %")
+        self.f_taper.setToolTip("Size of the profile at the end of the path (a closed path: at the far side,\n"
+                                "halfway round), as % of its drawn size. 100 = no taper.")
+        self.f_turns = QDoubleSpinBox()
+        self.f_turns.setRange(0.05, 200)
+        self.f_turns.setDecimals(2)
+        self.f_turns.setToolTip("A closed path: go round this many times (with a Rise: a coil, a spring, a\n"
+                                "spiral ring). 1 = once round.")
+        self.f_rise = QDoubleSpinBox()
+        self.f_rise.setRange(-1000, 1000)
+        self.f_rise.setDecimals(2)
+        self.f_rise.setSuffix(" mm")
+        self.f_rise.setToolTip("Lift the path this far out of its drawing's plane from start to end, evenly\n"
+                               "(a coil's height, a bypass that climbs)")
+        self.f_graph = QComboBox()
+        self.f_graph.setToolTip("Another path drawing read as a graph of height along this path: its left end\n"
+                                "is this path's start, its right end the end, up is higher (mm, from its\n"
+                                "dimensions). A wave around a band, a shank that dips, a twisting vine.")
+        self.f_graph.currentIndexChanged.connect(self.on_props)
+        self.f_width = QComboBox()
+        self.f_width.setToolTip("Two-rail sweep across the path: another path drawing with two lines (or one\n"
+                                "closed outline), read left to right along this path. The profile's width is\n"
+                                "fitted between them at every point: a shank that flares into its head.\n"
+                                "(Drawing THIS path as two lines fits the profile's height between them:\n"
+                                "the inside and outside of a band, so its thickness follows the drawing.)")
+        self.f_width.currentIndexChanged.connect(self.on_props)
+        self.f_rail_fit = QComboBox()
+        self.f_rail_fit.addItems(RAIL_FITS)
+        self.f_rail_fit.setToolTip("stretch: only the railed direction is fitted to the rails\n"
+                                   "uniform: the whole profile scales with the rails (a horn, a tapering wire)")
+        self.f_rail_fit.currentIndexChanged.connect(self.on_props)
+        self.f_puff = QDoubleSpinBox()
+        self.f_puff.setRange(0, 200)
+        self.f_puff.setDecimals(2)
+        self.f_puff.setSuffix(" mm")
+        self.f_puff.setSpecialValueText("off")
+        self.f_puff.setToolTip("Puff this outline into a rounded body this thick at its thickest: one drawing\n"
+                               "makes a leaf, a heart, a petal, a pebble. Other views in the step still trim it.")
+        self.f_puff_prof = QComboBox()
+        self.f_puff_prof.addItems(["full", "soft", "rim"])
+        self.f_puff_prof.setToolTip("full: a cushion, rising quickly at the edge\nsoft: a gentle dome, thin soft edge\n"
+                                    "rim: flat on top, the rim rounded over")
+        self.f_puff_edge = QDoubleSpinBox()
+        self.f_puff_edge.setRange(0, 100)
+        self.f_puff_edge.setDecimals(2)
+        self.f_puff_edge.setSuffix(" mm")
+        self.f_puff_edge.setSpecialValueText("to the middle")
+        self.f_puff_edge.setToolTip("How wide the rounded edge is; flat beyond it. 0 = domed all the way to the middle\n"
+                                    "(rim: 0 = rounded over half the thickness)")
+        self.f_puff_side = QComboBox()
+        self.f_puff_side.addItems(["both", "front"])
+        self.f_puff_side.setToolTip("both: puffed front and back\nfront: flat back (a pendant, a cabochon)")
+        self.f_rev_angle = QDoubleSpinBox()
+        self.f_rev_angle.setRange(1, 360)
+        self.f_rev_angle.setDecimals(1)
+        self.f_rev_angle.setSuffix("°")
+        self.f_rev_angle.setToolTip("How far round the profile is spun, centred on where it's drawn: less than\n"
+                                    "360 leaves a gap opposite it (an open cuff, a C, a horseshoe)")
+        for sp in (self.f_twist, self.f_taper, self.f_turns, self.f_rise, self.f_puff, self.f_puff_edge,
+                   self.f_rev_angle):
+            sp.valueChanged.connect(self.on_props)
+        for cb in (self.f_puff_prof, self.f_puff_side):
+            cb.currentIndexChanged.connect(self.on_props)
         self.f_fit = QComboBox()
         self.f_fit.addItems(FIT_MODES)
         self.f_fit.setToolTip("corners: keep sharp corners and straight runs, smooth curves elsewhere\n"
@@ -1882,8 +2085,23 @@ class MainWindow(QMainWindow):
         f.addRow("Kind", self.f_kind)
         f.addRow("Section plane", self.f_plane)
         f.addRow("Section makes", self.f_mode)
-        f.addRow("Loft station", self.f_station)
+        self.f_station_label = QLabel("Loft station")
+        f.addRow(self.f_station_label, self.f_station)
         f.addRow(self.f_follow)
+        self.f_twist_label, self.f_taper_label = QLabel("Twist"), QLabel("Taper to")
+        f.addRow(self.f_twist_label, self.f_twist)
+        f.addRow(self.f_taper_label, self.f_taper)
+        self.kind_rows = {}
+        for key, label, wdg in (("turns", "Turns", self.f_turns), ("rise", "Rise", self.f_rise),
+                                ("graph", "Height graph", self.f_graph), ("width", "Width rails", self.f_width),
+                                ("rail_fit", "Fit to rails", self.f_rail_fit), ("puff", "Puff", self.f_puff),
+                                ("puff_prof", "Puff shape", self.f_puff_prof),
+                                ("puff_edge", "Rounded edge", self.f_puff_edge),
+                                ("puff_side", "Puff sides", self.f_puff_side),
+                                ("rev_angle", "Revolve", self.f_rev_angle)):
+            lab = QLabel(label)
+            f.addRow(lab, wdg)
+            self.kind_rows[key] = (lab, wdg)
         f.addRow(self.f_help)
         f.addRow(self.f_use)
         f.addRow(self.f_flip_h)
@@ -1951,9 +2169,14 @@ class MainWindow(QMainWindow):
         b_add = QPushButton("Add depth map…")
         b_add.setToolTip("A grayscale image: white = high, black = low (e.g. from your depth mapper)")
         b_add.clicked.connect(self.add_relief)
+        b_stamp = QPushButton("Stamp a drawing…")
+        b_stamp.setToolTip("Use a line drawing (a monogram, a motif, a cut-out pattern) as a depth map:\n"
+                           "its filled shapes or its lines are raised, engraved or cut through, like any depth map")
+        b_stamp.clicked.connect(self.add_stamp)
         b_del = QPushButton("Remove")
         b_del.clicked.connect(self.remove_relief)
         row.addWidget(b_add)
+        row.addWidget(b_stamp)
         row.addWidget(b_del)
         lay.addLayout(row)
 
@@ -2188,6 +2411,69 @@ class MainWindow(QMainWindow):
         self.canvas.draw_reliefs()
         self._mark_dirty()
 
+    def add_stamp(self):
+        """A drawing turned into a depth map (white = the drawn shapes, or the lines), placed over
+        this view like any depth map: raise it, engrave it (negative offset) or cut it through."""
+        v = self.current
+        if v is None:
+            return
+        if v.kind not in ("front", "side", "top"):
+            QMessageBox.information(self, "Stamp", "Stamps go on a front, side or top view, like depth maps.")
+            return
+        others = [x for x in self.project.views if x is not v]
+        labels = [f"{x.name or os.path.basename(x.image_path)}  (a drawing in this project)" for x in others]
+        labels.append("An image file…")
+        choice, ok = QInputDialog.getItem(self, "Stamp a drawing", "Which drawing?", labels, len(labels) - 1, False)
+        if not ok:
+            return
+        if choice == labels[-1]:
+            src, _ = QFileDialog.getOpenFileName(self, "Drawing to stamp", os.path.dirname(v.image_path),
+                                                 "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp)")
+            if not src:
+                return
+            sview = View(src, "reference")
+        else:
+            sview = others[labels.index(choice)]
+        how, ok = QInputDialog.getItem(self, "Stamp a drawing", "What should stand out?",
+                                       ["The shapes, filled in (closed outlines; inner ones are holes)",
+                                        "The lines themselves (line engraving or raised wire lines)"], 0, False)
+        if not ok:
+            return
+        from .silhouette import fill_ink, view_ink
+        gray = cv2.imread(sview.image_path, cv2.IMREAD_GRAYSCALE)
+        if gray is None:
+            QMessageBox.warning(self, "Stamp", f"Couldn't read {sview.image_path}")
+            return
+        if how.startswith("The shapes"):
+            m = fill_ink(sview, view_ink(sview, gray)[0], gray.shape)
+        else:
+            ink, f = view_ink(sview, gray)
+            m = cv2.resize(ink, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR) if f < 1 else ink
+        ys, xs = np.nonzero(m)
+        if len(xs) == 0:
+            QMessageBox.warning(self, "Stamp", "No shapes found in that drawing. Try a crop or 'Close gaps' on it.")
+            return
+        pad = 8
+        x0, x1 = max(0, xs.min() - pad), min(m.shape[1], xs.max() + pad + 1)
+        y0, y1 = max(0, ys.min() - pad), min(m.shape[0], ys.max() + pad + 1)
+        m = m[y0:y1, x0:x1]
+        # Smooth the pixel steps off the edge (a 1-2 px ramp): the relief's walls come out clean.
+        m = cv2.GaussianBlur(m, (0, 0), 1.0)
+        folder = os.path.dirname(os.path.abspath(self.project.path)) if self.project.path else os.path.dirname(v.image_path)
+        base = os.path.splitext(os.path.basename(sview.image_path))[0]
+        out = os.path.join(folder, f"{base}-stamp.png")
+        k = 1
+        while os.path.exists(out):
+            k += 1
+            out = os.path.join(folder, f"{base}-stamp{k}.png")
+        # White shapes, and the same shapes as the alpha channel: outside them the model is left alone.
+        cv2.imwrite(out, cv2.merge([m, m, m, m]))
+        self._add_relief_file(v, out)
+        self.current_relief.blur = 0.5
+        self.statusBar().showMessage("Stamp added: place it, then Apply. Height raises the shapes; to engrave "
+                                     "them set Height 0 and Offset to minus the depth (e.g. −0.3); Invert plus "
+                                     "'Cut through below' 0.5 cuts them right through (openwork).", 15000)
+
     def add_relief(self):
         v = self.current
         if v is None:
@@ -2200,6 +2486,9 @@ class MainWindow(QMainWindow):
                                            "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp)")
         if not p:
             return
+        self._add_relief_file(v, p)
+
+    def _add_relief_file(self, v: View, p: str):
         r = Relief(p, name=os.path.splitext(os.path.basename(p))[0])
         v.reliefs.append(r)
         self._refresh_reliefs(len(v.reliefs) - 1)
@@ -2454,14 +2743,36 @@ class MainWindow(QMainWindow):
             self.canvas.show_view(None)
             self.side_stack.setCurrentIndex(1)
             st = self.current_step
-            for wd in (self.s_name, self.s_op, self.s_enabled, *self.s_off):
+            step_w = (self.s_name, self.s_op, self.s_enabled, *self.s_off, *self.s_rot, self.s_repeat,
+                      self.s_copies, self.s_span, self.s_path, self.s_align, self.s_alt, self.s_spacing,
+                      self.s_round, self.s_join, self.s_hollow, self.s_open)
+            for wd in step_w:
                 wd.blockSignals(True)
             self.s_name.setText(st.name)
             self.s_op.setCurrentText(st.op)
             self.s_enabled.setChecked(st.enabled)
             for sp, val in zip(self.s_off, st.offset):
                 sp.setValue(val)
-            for wd in (self.s_name, self.s_op, self.s_enabled, *self.s_off):
+            for sp, val in zip(self.s_rot, st.rotate):
+                sp.setValue(val)
+            self.s_repeat.setCurrentText(st.repeat)
+            self.s_copies.setValue(st.copies)
+            self.s_span.setValue(st.span)
+            self.s_path.clear()
+            self.s_path.addItem("—", "")
+            for pv in self.project.views:
+                if pv.kind == "path":
+                    self.s_path.addItem(pv.name or os.path.basename(pv.image_path), pv.id)
+            self.s_path.setCurrentIndex(max(0, self.s_path.findData(st.repeat_path)))
+            self.s_align.setChecked(st.path_align)
+            self.s_alt.setValue(st.alternate)
+            self.s_spacing.setValue(st.spacing)
+            self.s_round.setValue(st.round_edges)
+            self.s_join.setValue(st.round_join)
+            self.s_hollow.setValue(st.hollow)
+            self.s_open.setCurrentText(st.hollow_open)
+            self._sync_step_ui()
+            for wd in step_w:
                 wd.blockSignals(False)
             self._set_panel_enabled(True)
 
@@ -2528,11 +2839,34 @@ class MainWindow(QMainWindow):
         st.op = self.s_op.currentText()
         st.enabled = self.s_enabled.isChecked()
         st.offset = [sp.value() for sp in self.s_off]
+        st.rotate = [sp.value() for sp in self.s_rot]
+        st.repeat = self.s_repeat.currentText()
+        st.copies = self.s_copies.value()
+        st.span = self.s_span.value()
+        st.repeat_path = self.s_path.currentData() or ""
+        st.path_align = self.s_align.isChecked()
+        st.alternate = self.s_alt.value()
+        st.spacing = self.s_spacing.value()
+        st.round_edges = self.s_round.value()
+        st.round_join = self.s_join.value()
+        st.hollow = self.s_hollow.value()
+        st.hollow_open = self.s_open.currentText()
+        self._sync_step_ui()
         self._mark_dirty()
         it = self.tree.currentItem()
         if it is not None and it.data(0, Qt.UserRole)[0] == "step":
             i = self.project.steps.index(st)
             it.setText(0, f"{i + 1}. {st.name}  [{st.op}]{'' if st.enabled else '  (off)'}")
+
+    def _sync_step_ui(self):
+        r = self.s_repeat.currentText()
+        self.s_copies.setEnabled(r != "none" and not r.startswith("mirror"))
+        self.s_span.setEnabled(r.startswith("around"))
+        self.s_path.setEnabled(r == "along path")
+        self.s_align.setEnabled(r == "along path")
+        self.s_alt.setEnabled(r == "along path")
+        self.s_spacing.setEnabled(r.startswith("row"))
+        self.s_open.setEnabled(self.s_hollow.value() > 0)
 
     def clear_cache(self):
         from .geometry import clear_cache
@@ -2584,6 +2918,7 @@ class MainWindow(QMainWindow):
         self.dirty = False
         self.shape = None
         self.relief_mesh = None
+        self._pmesh = None
         self.canvas.project = self.project
         self._step_status.clear()
         self._cur_view = self.project.views[0].id if self.project.views else None
@@ -2630,7 +2965,9 @@ class MainWindow(QMainWindow):
             return
         widgets = (self.f_name, self.f_kind, self.f_plane, self.f_use, self.f_flip_h, self.f_flip_v,
                    self.f_holes, self.f_thresh, self.f_gaps, self.f_mode, self.f_station, self.f_follow,
-                   self.f_fit, self.f_smoothing, self.f_corner, self.f_step, self.f_snap, self.f_sym)
+                   self.f_fit, self.f_smoothing, self.f_corner, self.f_step, self.f_snap, self.f_sym,
+                   self.f_twist, self.f_taper, self.f_turns, self.f_rise, self.f_graph, self.f_puff,
+                   self.f_width, self.f_rail_fit, self.f_puff_prof, self.f_puff_edge, self.f_puff_side, self.f_rev_angle)
         for wd in widgets:
             wd.blockSignals(True)
         self.f_step.clear()
@@ -2651,6 +2988,26 @@ class MainWindow(QMainWindow):
         self.f_mode.setCurrentText(v.section_mode)
         self.f_station.setValue(v.station)
         self.f_follow.setChecked(v.follow_path)
+        self.f_twist.setValue(v.twist)
+        self.f_taper.setValue(v.taper)
+        self.f_turns.setValue(v.turns)
+        self.f_rise.setValue(v.rise)
+        self.f_graph.clear()
+        self.f_graph.addItem("—", "")
+        for gv in self.project.views:
+            if gv.kind == "path" and gv is not v:
+                self.f_graph.addItem(gv.name or os.path.basename(gv.image_path), gv.id)
+        self.f_graph.setCurrentIndex(max(0, self.f_graph.findData(v.height_graph)))
+        self.f_width.clear()
+        for i in range(self.f_graph.count()):
+            self.f_width.addItem(self.f_graph.itemText(i), self.f_graph.itemData(i))
+        self.f_width.setCurrentIndex(max(0, self.f_width.findData(v.width_rails)))
+        self.f_rail_fit.setCurrentText(v.rail_fit if v.rail_fit in RAIL_FITS else "stretch")
+        self.f_puff.setValue(v.puff)
+        self.f_puff_prof.setCurrentText(v.puff_profile)
+        self.f_puff_edge.setValue(v.puff_edge)
+        self.f_puff_side.setCurrentText(v.puff_side)
+        self.f_rev_angle.setValue(v.revolve_angle)
         self.f_fit.setCurrentText(v.fit if v.smooth else "lines")
         self.f_smoothing.setValue(v.smoothing)
         self.f_corner.setValue(int(v.corner_angle))
@@ -2670,13 +3027,27 @@ class MainWindow(QMainWindow):
         if not v:
             return
         sec = v.kind == "section"
-        self.f_plane.setEnabled(sec)
+        path = v.kind == "path"
+        self.f_plane.setEnabled(sec or path)
         self.f_mode.setEnabled(sec)
+        sweep = sec and v.section_mode == "sweep"
         loft = sec and v.section_mode == "loft"
-        self.f_station.setEnabled(loft and not (v.parent and v.marker))
+        self.f_station.setEnabled((loft or sweep) and not (v.parent and v.marker))
         self.f_station.setToolTip("Set by the section line on its main view" if v.parent and v.marker
+                                  else "Typed station: % along the path from its start" if sweep
                                   else "Typed station: degrees around the axis, or mm along the normal")
-        self.f_station.setSuffix("°" if v.axis else " mm")
+        self.f_station.setSuffix(" %" if sweep else "°" if v.axis else " mm")
+        self.f_station_label.setText("Path station" if sweep else "Loft station")
+        for wdg in (self.f_twist, self.f_taper, self.f_twist_label, self.f_taper_label):
+            wdg.setVisible(path)
+        flat_view = v.kind in ("front", "side", "top") or (sec and v.effective_section_mode() == "extrude")
+        show = {"turns": path, "rise": path, "graph": path, "width": path, "rail_fit": path,
+                "puff": flat_view,
+                "puff_prof": flat_view and v.puff > 0, "puff_edge": flat_view and v.puff > 0,
+                "puff_side": flat_view and v.puff > 0, "rev_angle": sec and v.effective_section_mode() == "revolve"}
+        for key, (lab, wdg) in self.kind_rows.items():
+            lab.setVisible(show[key])
+            wdg.setVisible(show[key])
         self.f_follow.setEnabled(loft and bool(v.axis))
         self.f_help.setText(KIND_HELP.get(v.kind, ""))
 
@@ -2700,6 +3071,18 @@ class MainWindow(QMainWindow):
         v.section_mode = self.f_mode.currentText()
         v.station = self.f_station.value()
         v.follow_path = self.f_follow.isChecked()
+        v.twist = self.f_twist.value()
+        v.taper = self.f_taper.value()
+        v.turns = self.f_turns.value()
+        v.rise = self.f_rise.value()
+        v.height_graph = self.f_graph.currentData() or ""
+        v.width_rails = self.f_width.currentData() or ""
+        v.rail_fit = self.f_rail_fit.currentText()
+        v.puff = self.f_puff.value()
+        v.puff_profile = self.f_puff_prof.currentText()
+        v.puff_edge = self.f_puff_edge.value()
+        v.puff_side = self.f_puff_side.currentText()
+        v.revolve_angle = self.f_rev_angle.value()
         v.threshold = self.f_thresh.value()
         v.close_gaps = self.f_gaps.value()
         new_step = self.project.steps[self.f_step.currentIndex()] if self.f_step.currentIndex() >= 0 else None
@@ -2745,6 +3128,9 @@ class MainWindow(QMainWindow):
 
     def refresh_outline(self):
         v = self.current
+        if v is not None and v.kind == "path":
+            self._show_path(v)
+            return
         geo = v is not None and v.kind in ("front", "side", "top", "section")
         if not geo or not self.show_outline.isChecked():
             self.canvas.set_outline(None)
@@ -2782,6 +3168,44 @@ class MainWindow(QMainWindow):
         except Exception as ex:
             self.canvas.set_outline(None)
             self.statusBar().showMessage(f"Outline failed: {ex}")
+
+    def _show_path(self, v: View):
+        """A path drawing: the traced centre line (green), its start (red dot) and direction."""
+        from .curves import Segment
+        from .sweep import SweepError, path_lines
+        self.canvas.set_outline(None)
+        self.canvas.snap_points = []
+        self._update_origin_banner()
+        if not self.show_outline.isChecked():
+            self.canvas.set_fit(None)
+            return
+        try:
+            pts, closed, rails = path_lines(v, cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE))
+        except SweepError as ex:
+            self.canvas.set_fit(None)
+            self.statusBar().showMessage(f"{v.name or 'Path'}: {ex}", 8000)
+            return
+        if closed:
+            # same start and direction as the sweep: 12 o'clock, clockwise on screen
+            x, y = pts[:, 0], pts[:, 1]
+            if float(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y)) < 0:   # y down: > 0 = clockwise
+                pts = pts[::-1]
+            c = pts.mean(0)
+            i = int(np.argmin(np.abs(np.arctan2(pts[:, 0] - c[0], c[1] - pts[:, 1]))))
+            pts = np.vstack([np.roll(pts, -i, 0)])
+        elif pts[0, 0] > pts[-1, 0]:
+            pts = pts[::-1]
+        step = max(1, len(pts) // 600)
+        seg = Segment("spline", np.vstack([pts[::step], pts[-1:]] if not closed else [pts[::step], pts[:1]]))
+        fits = [[seg]]
+        for r in rails or []:
+            st = max(1, len(r) // 600)
+            fits.append([Segment("spline", np.vstack([r[::st], r[:1]] if closed else [r[::st], r[-1:]]))])
+        self.canvas.set_fit(fits)
+        self.statusBar().showMessage(
+            f"{v.name or 'Path'}: {'closed' if closed else 'open'} path traced"
+            f"{' between two rails (the profile is fitted between them)' if rails else ''}. The red dot is its start "
+            "(station 0 %); stations run " + ("clockwise." if closed else "from there to the other end."), 6000)
 
     def _approx_mm_per_px(self, v: View) -> float:
         hints = [d.value / d.pixel_length() for d in v.dimensions if d.pixel_length() > 0]
@@ -2873,18 +3297,23 @@ class MainWindow(QMainWindow):
                 return
             child = View(f, want, os.path.splitext(os.path.basename(f))[0], step=parent.step)
             if want == "section":
-                child.section_mode = "loft"
-                child.section_plane = "side" if parent.kind == "front" else "front"
+                child.section_mode = "sweep" if parent.kind == "path" else "loft"
+                pk = parent.section_plane if parent.kind == "path" else parent.kind
+                child.section_plane = "side" if pk == "front" else "front"
             self.project.views.append(child)
         else:
             child = cands[labels.index(choice)]
         child.parent, child.marker = parent.id, marker
-        if want == "section" and child.section_mode == "auto":
+        if want == "section" and parent.kind == "path":
+            child.section_mode = "sweep"
+        elif want == "section" and child.section_mode in ("auto", "sweep"):
             child.section_mode = "loft"
         self._mark_dirty()
         self._refresh_tree()
         self.canvas.redraw_overlays()
-        hint = ("Now open the section and draw its revolve axis if it goes around the ring."
+        hint = ("The section line sets where along the path this profile sits. Mark the profile's origin "
+                "at the point that should ride on the path." if want == "section" and parent.kind == "path" else
+                "Now open the section and draw its revolve axis if it goes around the ring."
                 if want == "section" and not child.axis else
                 "Now open the detail and draw its Detail boundary circle around the same area."
                 if want == "detail" and not child.boundary else "")
@@ -2962,11 +3391,17 @@ class MainWindow(QMainWindow):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self._thread = QThread(self)
         self._worker = BuildWorker(self.project, upto if isinstance(upto, str) else None)
-        self._worker.progress.connect(lambda t: self.statusBar().showMessage(f"Building… {t}"))
+        # a bound method of the window, not a lambda: a lambda runs in the worker's thread, and
+        # touching the status bar from there crashes Qt (a timer started in the wrong thread)
+        self._worker.progress.connect(self._on_build_progress)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.done.connect(self._on_built)
         self._thread.start()
+
+    @Slot(str)
+    def _on_build_progress(self, text: str):
+        self.statusBar().showMessage(f"Building… {text}")
 
     def _on_built(self, shape, issues, steps, relief_mesh=None):
         QApplication.restoreOverrideCursor()
@@ -2975,6 +3410,8 @@ class MainWindow(QMainWindow):
         self._thread = None
         self.build_action.setEnabled(True)
         self.preview.show_issues(issues)
+        self._build_issues = list(issues)
+        self._pmesh = None
         self._step_status = {r.step_id: ("✓ reused" if r.cached else "✓ built") for r in steps}
         self._refresh_tree()
         if shape is None:
@@ -3006,32 +3443,153 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.preview)
         self.statusBar().showMessage(text)
 
-    def export(self, fmt: str):
+    def _need_model(self, what: str) -> bool:
         if self.shape is None:
-            QMessageBox.information(self, "Export", "Build the model first (Build 3D model).")
+            QMessageBox.information(self, what, "Build the model first (Build 3D model).")
+            return False
+        return True
+
+    def _print_mesh(self):
+        """The clean print mesh of the current build (made once per build)."""
+        if self._pmesh is None:
+            from .printprep import print_mesh
+            self._pmesh = print_mesh(self.shape, self.relief_mesh, self.project.settings.stl_tolerance)
+        return self._pmesh
+
+    def _part_name(self) -> str:
+        return os.path.basename(os.path.splitext(self.project.path or "part")[0].replace(".sketchcad", ""))
+
+    def export(self, fmt: str | None):
+        if not self._need_model("Export"):
             return
         base = os.path.splitext(self.project.path or "part")[0].replace(".sketchcad", "")
-        p, _ = QFileDialog.getSaveFileName(self, f"Export {fmt.upper()}", f"{base}.{fmt}",
-                                           "STL mesh (*.stl)" if fmt == "stl" else "STEP solid (*.step *.stp)")
+        filters = {"3mf": "3MF print file (*.3mf)", "stl": "STL mesh (*.stl)", "step": "STEP solid (*.step *.stp)"}
+        order = [fmt] + [k for k in filters if k != fmt] if fmt else ["3mf", "stl", "step"]
+        p, chosen = QFileDialog.getSaveFileName(self, "Export", f"{base}.{order[0]}",
+                                                ";;".join(filters[k] for k in order))
         if not p:
             return
+        if not p.lower().endswith((".3mf", ".stl", ".step", ".stp")):
+            p += "." + next(k for k in filters if filters[k] == chosen)
         from .geometry import export
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            export(self.shape, p, tolerance=self.project.settings.stl_tolerance, relief_mesh=self.relief_mesh)
-            msg = f"Exported {p}"
-            if fmt == "step" and self.relief_mesh is not None:
-                msg += " (STEP can't hold the depth-map relief: it is the model without it; use STL for the relief)"
-            self.statusBar().showMessage(msg, 10000)
+            if p.lower().endswith((".step", ".stp")):
+                export(self.shape, p)
+                msg = f"Exported {p}"
+                if self.relief_mesh is not None:
+                    msg += " (STEP can't hold the depth-map relief: it is the model without it; use 3MF or STL)"
+            else:
+                pe = self._write_print_file(p)
+                msg = f"Exported {p}: {self._print_summary(pe)}"
+            self.statusBar().showMessage(msg, 15000)
         except Exception as ex:
             QMessageBox.critical(self, "Export failed", str(ex))
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _write_print_file(self, path: str):
+        from .printprep import export_print
+        return export_print(self.shape, self.relief_mesh, path, self.project.print,
+                            self.project.settings.stl_tolerance, self._part_name(), pm=self._print_mesh())
+
+    @staticmethod
+    def _print_summary(pe) -> str:
+        t = (f"{pe.size[0]:.2f} × {pe.size[1]:.2f} × {pe.size[2]:.2f} mm on the plate, {pe.orient}, "
+             f"{pe.triangles:,} triangles")
+        if pe.scale != 1:
+            t += f", scaled up {100 * (pe.scale - 1):.2f} % for shrinkage"
+        return t
+
+    def print_settings(self):
+        from .print_ui import PrintDialog
+        dlg = PrintDialog(self, self.project.print)
+        if dlg.exec() == QDialog.Accepted:
+            dlg.apply(self.project.print)
+            self._mark_dirty()
+
+    def print_check(self, quiet: bool = False):
+        """Closed mesh, loose pieces and walls thinner than the minimum; thin areas turn red."""
+        if not self._need_model("Print check"):
+            return None
+        from .advisor import Issue
+        from .printprep import thin_walls
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        self.statusBar().showMessage("Print check: looking for thin walls…")
+        QApplication.processEvents()
+        try:
+            pm = self._print_mesh()
+            rep = thin_walls(pm, self.project.print.min_wall)
+        except Exception as ex:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Print check", f"The print check failed: {ex}")
+            return None
+        QApplication.restoreOverrideCursor()
+        issues = []
+        issues.append(Issue("info" if pm.closed else "warning", "Print",
+                            "The mesh is closed and solid: it will slice without repairs." if pm.closed else
+                            "The mesh isn't a closed solid; most slicers repair it, but check the result."))
+        for n in pm.notes:
+            issues.append(Issue("warning", "Print", n))
+        if pm.removed:
+            issues.append(Issue("info", "Print", f"{pm.removed} empty sliver(s) where surfaces just touch "
+                                                 "are left out of the print file."))
+        issues.append(Issue("warning" if rep.areas else "info", "Print", rep.summary()))
+        self.preview.show_issues(issues + self._build_issues)
+        self.preview.set_highlight(rep if rep.areas else None)
+        self.tabs.setCurrentWidget(self.preview)
+        msg = rep.summary().split(". They")[0]
+        self.statusBar().showMessage(f"Print check: {msg}", 15000)
+        return rep
+
+    def send_to_slicer(self):
+        if not self._need_model("Send to slicer"):
+            return
+        from .print_ui import PrintDialog, detected_slicers, saved_slicer
+        from .printprep import launch
+        sl = saved_slicer()
+        if sl is None:
+            found = detected_slicers()
+            if len(found) == 1:
+                sl = found[0]
+            else:
+                QMessageBox.information(self, "Send to slicer",
+                                        "Pick the slicer to use (it's remembered), then send again."
+                                        if found else "No slicer was found on this computer. Choose its "
+                                        "program file with 'Other program…' (an AppImage works too).")
+                dlg = PrintDialog(self, self.project.print)
+                if dlg.exec() != QDialog.Accepted:
+                    return
+                dlg.apply(self.project.print)
+                self._mark_dirty()
+                sl = saved_slicer()
+                if sl is None:
+                    return
+        fmt = self.project.print.format if self.project.print.format in ("3mf", "stl") else "3mf"
+        folder = os.path.dirname(os.path.abspath(self.project.path)) if self.project.path else tempfile.gettempdir()
+        path = os.path.join(folder, f"{self._part_name()}-print.{fmt}")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            pe = self._write_print_file(path)
+        except Exception as ex:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Send to slicer", f"Couldn't write the print file: {ex}")
+            return
+        QApplication.restoreOverrideCursor()
+        rep = self.print_check()
+        try:
+            launch(sl[1], path)
+        except OSError as ex:
+            QMessageBox.critical(self, "Send to slicer", f"Couldn't start {sl[0]}: {ex}\n\nThe file is at {path}")
+            return
+        warn = f"  ·  {rep.areas} thin area(s) shown in red" if rep and rep.areas else ""
+        self.statusBar().showMessage(f"Sent to {sl[0]}: {path}  ·  {self._print_summary(pe)}{warn}", 20000)
 
     def open_in_viewer(self):
-        if self.shape is None:
-            QMessageBox.information(self, "Open in viewer", "Build the model first.")
+        if not self._need_model("Open in viewer"):
             return
-        from .geometry import export
-        p = os.path.join(tempfile.gettempdir(), "sketchcad_preview.stl")
-        export(self.shape, p, relief_mesh=self.relief_mesh)
+        p = os.path.join(tempfile.gettempdir(), f"sketchcad_preview.{self.project.print.format}")
+        self._write_print_file(p)
         subprocess.Popen(["xdg-open", p])
 
     # ---- panel layout

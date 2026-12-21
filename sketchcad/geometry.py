@@ -34,7 +34,7 @@ from .scaling import AxisMap, solve_axis
 from .silhouette import Outline, filled_mask, outlines, symmetrize, view_ink
 
 AXIS_VEC = {"X": np.array([1.0, 0, 0]), "Y": np.array([0, 1.0, 0]), "Z": np.array([0, 0, 1.0])}
-GEOMETRY_KINDS = ("front", "side", "top", "section")
+GEOMETRY_KINDS = ("front", "side", "top", "section", "path")
 
 
 class BuildError(Exception):
@@ -57,6 +57,7 @@ class PreparedView:
     dim_u: list[float] = field(default_factory=list)
     dim_v: list[float] = field(default_factory=list)
     diameters: list[float] = field(default_factory=list)
+    path_closed: bool = False                         # path drawings: a closed loop
 
     @property
     def frame(self):
@@ -279,8 +280,10 @@ def _view_mask(v: View, gray: np.ndarray, project: Project | None, keep_both_sid
 
 def _sizes_axis(pv: PreparedView, col: int) -> bool:
     """Whether this view's full outline extent along image axis col (0=u, 1=v) is the part's
-    extent. Loft stations vary on purpose, and a revolve profile shows only one side radially."""
-    if pv.mode == "loft":
+    extent. Loft stations vary on purpose, and a revolve profile shows only one side radially.
+    A path is the centre line of a sweep (the profile adds to it), and a sweep profile is a
+    cross-section, so neither gives the part's extent."""
+    if pv.mode in ("loft", "path", "sweep"):
         return False
     if pv.mode == "revolve" and pv.revolve_axis:
         radial_col = 1 if pv.revolve_axis[0] == "h" else 0
@@ -306,6 +309,16 @@ def prepare(project: Project, views: list[View] | None = None) -> list[PreparedV
         gray = cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE)
         if gray is None:
             raise BuildError(f"Could not read image {v.image_path}")
+        if v.kind == "path":
+            from .sweep import SweepError, path_lines
+            try:
+                ppx, closed, rails = path_lines(v, gray)
+            except SweepError as ex:
+                raise BuildError(f"{v.name or v.kind}: {ex}") from ex
+            # outlines: the centre line, then the two rails if it was drawn as two lines
+            ols = [Outline(_orient_px(v, p, gray.shape), []) for p in [ppx] + (rails or [])]
+            preps.append(PreparedView(v, ols, gray.shape, station=float(v.station), path_closed=closed))
+            continue
         mask, rev = view_mask(v, gray, project)
         ols = outlines(mask, min_area)
         if not ols:
@@ -415,7 +428,7 @@ def resolve_markers(project: Project, preps_by_id: dict[str, PreparedView], warn
     """Set loft stations from cutting lines drawn on parent views."""
     for pv in preps_by_id.values():
         v = pv.view
-        if v.kind != "section" or not v.parent or not v.marker or pv.mode != "loft":
+        if v.kind != "section" or not v.parent or not v.marker or pv.mode not in ("loft", "sweep"):
             continue
         par = preps_by_id.get(v.parent)
         if par is None:
@@ -430,6 +443,15 @@ def resolve_markers(project: Project, preps_by_id: dict[str, PreparedView], warn
                 continue
             preps_by_id[pview.id] = par
         x1, y1, x2, y2 = v.marker
+        if pv.mode == "sweep":
+            if par.view.kind != "path":
+                warnings.append(f"{pv.label}: a sweep profile's section line goes on its path drawing.")
+                continue
+            from .sweep import PathCurve
+            mid = par.to_mm(np.array([[(x1 + x2) / 2, (y1 + y2) / 2]]))[0]
+            pv.station = PathCurve(par, warnings, project).station_of(mid)
+            pv.station_from_marker = True
+            continue
         if pv.revolve_axis:
             A, R0, B, A_letter = _around_axis(pv)
             if par.frame[2] != A_letter:
@@ -610,7 +632,10 @@ def _view_solid(pv: PreparedView, depth: float) -> cq.Shape | None:
             kind, off = pv.revolve_axis
             axis_dir = r if kind == "h" else u
             start = (u if kind == "h" else r) * off       # the axis' distance from the origin
-            s = cq.Solid.revolve(ow, iws, 360.0, cq.Vector(*start), cq.Vector(*(start + axis_dir)))
+            ang = float(min(max(pv.view.revolve_angle, 1.0), 360.0))
+            s = cq.Solid.revolve(ow, iws, ang, cq.Vector(*start), cq.Vector(*(start + axis_dir)))
+            if ang < 360.0:   # centred on the drawn profile: an open cuff's gap sits opposite it
+                s = s.rotate(cq.Vector(*start), cq.Vector(*(start + axis_dir)), -ang / 2)
         else:
             off = cq.Vector(*(-n * depth))
             s = cq.Solid.extrudeLinear(ow.translate(off), [w.translate(off) for w in iws],
@@ -861,7 +886,20 @@ def _step_body(preps: list[PreparedView], project: Project, warnings: list[str])
     trimmers = []    # (body, pv): straight-through extrusions, which trim it
     axis_groups: dict[str, list[PreparedView]] = {}
     plane_groups: dict[str, list[PreparedView]] = {}
+    graphs = {g for v in project.views if v.kind == "path"
+              for g in (v.height_graph, v.width_rails) if g}
+    paths = [pv for pv in preps if pv.mode == "path" and pv.view.id not in graphs]
+    sweeps: dict[str, list[PreparedView]] = {}
     for pv in preps:
+        if pv.mode == "path":
+            continue
+        if pv.mode == "sweep":
+            par = next((p for p in paths if p.view.id == pv.view.parent), None) or (paths[0] if paths else None)
+            if par is None:
+                raise BuildError(f"{pv.label} is a sweep profile, but this step has no path drawing. "
+                                 "Add one (Kind: path) and draw the line to sweep along.")
+            sweeps.setdefault(par.view.id, []).append(pv)
+            continue
         if pv.mode == "loft":
             if pv.revolve_axis:
                 axis_groups.setdefault(_around_axis(pv)[3], []).append(pv)
@@ -869,10 +907,27 @@ def _step_body(preps: list[PreparedView], project: Project, warnings: list[str])
                 plane_groups.setdefault(pv.frame[2], []).append(pv)
         elif pv.mode == "revolve":
             shaped.append((_view_solid(pv, depth), None))
+        elif pv.mode == "extrude" and pv.view.puff > 0:
+            from .puff import puff_solid
+            try:
+                shaped.append((puff_solid(pv, warnings), None))
+            except Exception as ex:
+                raise BuildError(f"{pv.label}: couldn't puff the outline ({ex}).") from ex
         else:
             trimmers.append((_view_solid(pv, depth), pv))
     for grp in axis_groups.values():
         shaped.append((_axis_loft(grp, preps, project, warnings), None))
+    for p in paths:
+        prof = sweeps.get(p.view.id)
+        if not prof:
+            warnings.append(f"{p.label}: no profile is swept along this path. Add a section, set it to "
+                            "'sweep' and link it to the path with a section line (or keep one path per step).")
+            continue
+        from .sweep import SweepError, sweep_body
+        try:
+            shaped.append((sweep_body(p, prof, project, warnings), None))
+        except SweepError as ex:
+            raise BuildError(str(ex)) from ex
     for grp in plane_groups.values():
         b = _linear_loft(grp, project, warnings)
         if b is not None:
@@ -946,7 +1001,7 @@ def _code_version() -> str:
     if _CODE_VERSION is None:
         here = os.path.dirname(os.path.abspath(__file__))
         h = hashlib.sha1()
-        for fn in ("geometry.py", "curves.py", "silhouette.py", "scaling.py", "model.py"):
+        for fn in ("geometry.py", "curves.py", "silhouette.py", "scaling.py", "model.py", "sweep.py", "puff.py"):  # noqa: E501
             with open(os.path.join(here, fn), "rb") as f:
                 h.update(f.read())
         _CODE_VERSION = h.hexdigest()[:12]
@@ -1024,6 +1079,93 @@ def clear_cache(project: Project | None = None):
                 os.remove(os.path.join(d, fn))
 
 
+# ----------------------------------------------------------------------------- placing steps
+def step_transforms(project: Project, st: Step, warnings: list[str] | None = None) -> list[np.ndarray]:
+    """4x4 transforms (model mm) for each copy of a step's body: its rotation and move, then the
+    repeat around an axis or along a path."""
+    def rot(axis, deg):
+        a = math.radians(deg)
+        k = np.asarray(axis, float) / np.linalg.norm(axis)
+        K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+        M = np.eye(4)
+        M[:3, :3] = np.eye(3) + math.sin(a) * K + (1 - math.cos(a)) * K @ K
+        return M
+
+    def move(v):
+        M = np.eye(4)
+        M[:3, 3] = v
+        return M
+
+    rx, ry, rz = (list(st.rotate) + [0, 0, 0])[:3]
+    base = move(st.offset) @ rot((0, 0, 1), rz) @ rot((0, 1, 0), ry) @ rot((1, 0, 0), rx)
+    n = max(1, int(st.copies))
+    if st.repeat in ("around X", "around Y", "around Z") and n > 1:
+        ax = AXIS_VEC[st.repeat[-1]]
+        if abs(st.span) >= 360 - 1e-9:
+            angs = [360.0 * k / n for k in range(n)]
+        else:
+            angs = list(np.linspace(-st.span / 2, st.span / 2, n))
+        return [rot(ax, a) @ base for a in angs]
+    if st.repeat.startswith("row along") and n > 1:
+        ax = AXIS_VEC[st.repeat[-1]]
+        return [move(ax * (k - (n - 1) / 2) * st.spacing) @ base for k in range(n)]
+    if st.repeat.startswith("mirror"):
+        Mm = np.eye(4)
+        i = "XYZ".index(st.repeat[-1])
+        Mm[i, i] = -1.0
+        return [base, Mm @ base]
+    if st.repeat == "along path" and n >= 1:
+        pv = project.view_by_id(st.repeat_path)
+        if pv is None or pv.kind != "path":
+            if warnings is not None:
+                warnings.append(f"{st.name}: 'repeat along path' needs a path drawing; pick one in the step's settings.")
+            return [base]
+        from .sweep import PathCurve
+        try:
+            pp = prepare(project, [pv])[0]
+            pc = PathCurve(pp, [], project)
+        except Exception as ex:
+            if warnings is not None:
+                warnings.append(f"{st.name}: couldn't read the path for the repeat ({ex}).")
+            return [base]
+        fr = [k / n for k in range(n)] if pc.closed else (list(np.linspace(0, 1, n)) if n > 1 else [0.0])
+        _, T0, U0, N0 = pc.frame_at(fr[0])
+        F0 = np.stack([T0, U0, N0], 1)                    # the frame at the first copy
+        out = []
+        for k, f in enumerate(fr):
+            P, T, U, N = pc.frame_at(f)
+            M = move(P)
+            if st.path_align:
+                R = np.eye(4)
+                R[:3, :3] = np.stack([T, U, N], 1) @ F0.T   # turn the first frame onto this one
+                M = M @ R
+            if k % 2 == 1 and abs(st.alternate) > 1e-9:  # every other copy turned about the path
+                M = M @ rot(T if st.path_align else T0, st.alternate)
+            out.append(M @ base)
+        return out
+    return [base]
+
+
+def _apply_tf(shape: cq.Shape, M: np.ndarray) -> cq.Shape:
+    if np.allclose(M, np.eye(4)):
+        return shape
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.gp import gp_Trsf
+    t = gp_Trsf()
+    t.SetValues(*[float(x) for x in M[:3, :].reshape(-1)])
+    return cq.Shape.cast(BRepBuilderAPI_Transform(shape.wrapped, t, True).Shape())
+
+
+def place_step_body(project: Project, st: Step, body: cq.Shape, warnings: list[str]) -> cq.Shape:
+    """The step's body turned, moved and repeated as the step says (one shape)."""
+    tfs = step_transforms(project, st, warnings)
+    copies = [_apply_tf(body, M) for M in tfs]
+    if len(copies) == 1:
+        return copies[0]
+    out = copies[0].fuse(*copies[1:]).clean()
+    return out
+
+
 # ----------------------------------------------------------------------------- build
 def build_report(project: Project, upto: str | None = None, progress=None) -> BuildResult:
     """Build step by step. upto = a step id to stop after (for 'build to here').
@@ -1066,8 +1208,16 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
         # A fresh copy: a body straight out of earlier booleans can carry adjusted tolerances that
         # make the next boolean silently lose material.
         body = body.copy()
-        if any(abs(o) > 0 for o in st.offset):
-            body = body.translate(cq.Vector(*st.offset))
+        if st.hollow > 0 or st.round_edges > 0:
+            from .finishing import hollow, round_edges
+            if progress:
+                progress(f"Step {i + 1}/{len(steps)}: {st.name} (finishing)")
+            if st.round_edges > 0:
+                body = round_edges(body, st.round_edges, all_warnings, st.name)
+            if st.hollow > 0:
+                body = hollow(body, st.hollow, st.hollow_open, all_warnings, st.name)
+        body = place_step_body(project, st, body, all_warnings)
+        before = model
         if model is None:
             if st.op != "add":
                 all_warnings.append(f"{st.name}: the first step can only add material; treated as 'add'.")
@@ -1078,6 +1228,11 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
             model = model.cut(body).clean()
         else:
             model = _robust_intersect(model, body, 50.0, all_warnings)
+        if st.round_join > 0 and before is not None and man is None:
+            from .finishing import round_seam
+            if progress:
+                progress(f"Step {i + 1}/{len(steps)}: {st.name} (rounding the join)")
+            model = round_seam(model, before, body, st.round_join, all_warnings, st.name)
         if not model.Solids():
             raise BuildError(f"After step '{st.name}' nothing is left. Check its kind (add/cut) and position.")
         if man is not None:
@@ -1147,20 +1302,20 @@ def build(project: Project) -> cq.Shape:
 
 
 def export(shape: cq.Shape, path: str, tolerance: float = 0.01, relief_mesh=None,
-           angular: float = 0.05) -> None:
-    """STEP: the B-rep (depth-map relief can't be expressed there). STL: the relief mesh if
-    there is one, else a tessellation of the B-rep."""
+           angular: float = 0.1, print_settings=None, name: str = "SketchCAD part"):
+    """STEP: the B-rep as modelled (depth-map relief can't be expressed there). STL and 3MF:
+    print-ready (one clean closed mesh, the relief included, turned, scaled for shrinkage and
+    put on the build plate as print_settings say). Returns the PrintExport for STL/3MF."""
     lower = path.lower()
-    if lower.endswith(".stl") and relief_mesh is not None:
-        from .relief import write_stl
-        write_stl(path, *relief_mesh)
-    elif lower.endswith((".step", ".stp")):
+    if lower.endswith((".step", ".stp")):
         cq.exporters.export(cq.Workplane().add(shape), path, exportType="STEP")
-    elif lower.endswith(".stl"):
-        cq.exporters.export(cq.Workplane().add(shape), path, exportType="STL",
-                            tolerance=tolerance, angularTolerance=angular)
-    else:
-        raise ValueError("Export as .stl or .step")
+        return None
+    if lower.endswith((".stl", ".3mf")):
+        from .model import PrintSettings
+        from .printprep import export_print, print_mesh
+        pm = print_mesh(shape, relief_mesh, tolerance, angular)
+        return export_print(shape, relief_mesh, path, print_settings or PrintSettings(), tolerance, name, pm=pm)
+    raise ValueError("Export as .stl, .3mf or .step")
 
 
 def mesh(shape: cq.Shape, tolerance: float = 0.05, angular: float = 0.2):
