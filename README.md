@@ -373,8 +373,6 @@ python examples/make_sweeps.py examples/sweeps        # the sweep and repeat exa
   another view's surface can still leave a tiny flat (a fraction of a millimetre).
 - Edge rounding works on simple parts; on lofted or spline-heavy shapes the kernel often can't
   round every edge, and the model is shown unrounded with a warning.
-- Dimensions set lengths along an axis; angles, radii and diameters-as-circles aren't separate
-  dimension types yet (draw a diameter as a straight dimension across the circle).
 - A path is flat: it lies in the front, side or top plane. A path that climbs in 3D (a coil)
   isn't possible yet.
 
