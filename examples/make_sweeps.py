@@ -19,7 +19,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
-from make_ring_example import ellipse_pts, paper, rect_pts, stroke  # noqa: E402
+from make_ring_example import ellipse_pts, paper, stroke  # noqa: E402
 from sketchcad.model import Dimension, Project, Step, View  # noqa: E402
 
 
