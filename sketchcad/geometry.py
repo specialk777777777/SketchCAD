@@ -1147,20 +1147,20 @@ def build(project: Project) -> cq.Shape:
 
 
 def export(shape: cq.Shape, path: str, tolerance: float = 0.01, relief_mesh=None,
-           angular: float = 0.05) -> None:
-    """STEP: the B-rep (depth-map relief can't be expressed there). STL: the relief mesh if
-    there is one, else a tessellation of the B-rep."""
+           angular: float = 0.1, print_settings=None, name: str = "SketchCAD part"):
+    """STEP: the B-rep as modelled (depth-map relief can't be expressed there). STL and 3MF:
+    print-ready (one clean closed mesh, the relief included, turned, scaled for shrinkage and
+    put on the build plate as print_settings say). Returns the PrintExport for STL/3MF."""
     lower = path.lower()
-    if lower.endswith(".stl") and relief_mesh is not None:
-        from .relief import write_stl
-        write_stl(path, *relief_mesh)
-    elif lower.endswith((".step", ".stp")):
+    if lower.endswith((".step", ".stp")):
         cq.exporters.export(cq.Workplane().add(shape), path, exportType="STEP")
-    elif lower.endswith(".stl"):
-        cq.exporters.export(cq.Workplane().add(shape), path, exportType="STL",
-                            tolerance=tolerance, angularTolerance=angular)
-    else:
-        raise ValueError("Export as .stl or .step")
+        return None
+    if lower.endswith((".stl", ".3mf")):
+        from .model import PrintSettings
+        from .printprep import export_print, print_mesh
+        pm = print_mesh(shape, relief_mesh, tolerance, angular)
+        return export_print(shape, relief_mesh, path, print_settings or PrintSettings(), tolerance, name, pm=pm)
+    raise ValueError("Export as .stl, .3mf or .step")
 
 
 def mesh(shape: cq.Shape, tolerance: float = 0.05, angular: float = 0.2):

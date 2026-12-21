@@ -1003,6 +1003,8 @@ class Preview3D(QWidget):
             if state is not None:
                 sp.restoreState(state)
         self.mesh_item = None
+        self._highlight = None
+        self._corners = None
         self.grid = None
         self.axes = None
         show = _qsettings().value("preview/light_panel", "true") in (True, "true")
@@ -1148,6 +1150,8 @@ class Preview3D(QWidget):
         self._apply_background()
         if self.mesh_item is not None:
             self.mesh_item.setColor((*lt.colour, 1.0))
+            if self._highlight is not None:
+                self.set_highlight(self._highlight)
         self._update_info()
         self._lighting_changed()
 
@@ -1230,6 +1234,23 @@ class Preview3D(QWidget):
             text += f"\nWeight in {self.lighting.metal}: about {weight_grams(self._volume, self.lighting.metal):.2f} g"
         self.info.setText(text)
 
+    def set_highlight(self, report):
+        """Mark the thin areas a print check found (red), or clear the marks (None)."""
+        self._highlight = report
+        if self.gl is None or self.mesh_item is None or self._corners is None:
+            return
+        cv, cn, md = self._corners
+        if report is None:
+            md._vertexColors = None
+            md._vertexColorsIndexedByFaces = None
+        else:
+            # The shader reads alpha < 1 as "flagged" and paints it warning red in every look.
+            cols = np.tile(np.array([*self.lighting.colour, 1.0], np.float32), (len(cv), 1))
+            cols[report.sample(cv, cn)] = (0.95, 0.12, 0.08, 0.5)
+            md.setVertexColors(cols)
+        self.mesh_item.meshDataChanged()
+        self.mesh_item.update()
+
     def show_mesh(self, verts: np.ndarray, faces: np.ndarray, size_text: str, volume: float | None = None):
         self._size_text, self._volume = size_text, volume
         self._update_info()
@@ -1243,6 +1264,8 @@ class Preview3D(QWidget):
         cv, cf, cn = shaded(verts, faces)
         md = gl.MeshData(vertexes=(cv - c).astype(np.float32), faces=cf)
         md._vertexNormals = cn.astype(np.float32)     # smooth shading, creases kept sharp
+        self._corners = (cv, cn, md)
+        self._highlight = None
         self.mesh_item = gl.GLMeshItem(meshdata=md, smooth=True, shader=_metal_shader(),
                                        color=(*self.lighting.colour, 1.0), drawEdges=False)
         self.gl.addItem(self.mesh_item)
@@ -1331,7 +1354,12 @@ def _metal_shader():
                         c = v_color.rgb * (amb + 0.5 * keyS * dif + envS * sky * sky)
                             + vec3(1.0, 0.95, 0.85) * (keyS * k + rimS * rm);
                     }
-                    gl_FragColor = vec4(min(c * expo, vec3(1.0)), v_color.a);
+                    c = min(c * expo, vec3(1.0));
+                    if (v_color.a < 0.99) {                               // print check: too thin
+                        float l = dot(c, vec3(0.3, 0.5, 0.2));
+                        c = mix(vec3(0.95, 0.1, 0.06) * (0.35 + 0.9 * l), c, 0.15);
+                    }
+                    gl_FragColor = vec4(c, 1.0);
                 }
             """),
         ], uniforms={"u_p": Lighting().uniforms()})
@@ -1374,6 +1402,8 @@ class MainWindow(QMainWindow):
         self.project = Project()
         self.shape = None
         self.relief_mesh = None
+        self._pmesh = None
+        self._build_issues = []
         self.dirty = False
         self._thread = None
         self.resize(1400, 860)
@@ -1602,9 +1632,22 @@ class MainWindow(QMainWindow):
         self.build_action = act("Build 3D model", self.build_model, "Ctrl+B")
         tb.addAction(self.build_action)
         tb.widgetForAction(self.build_action).setObjectName("primary")
-        tb.addAction(act("Export STL", lambda: self.export("stl")))
-        tb.addAction(act("Export STEP", lambda: self.export("step")))
-        tb.addAction(act("Open in viewer", self.open_in_viewer, tip="Open the model in your default STL viewer"))
+        tb.addAction(act("Export…", lambda: self.export(None), "Ctrl+E",
+                         "Save the model as 3MF or STL (print-ready) or STEP (for other CAD programs)"))
+        tb.addAction(act("Print check", self.print_check, tip="Look for walls thinner than the minimum, loose pieces "
+                         "and holes in the mesh; thin areas turn red in the 3D view"))
+        self.send_action = act("Send to slicer", self.send_to_slicer, "Ctrl+P",
+                               "Write a print-ready file and open it in your slicer")
+        tb.addAction(self.send_action)
+        pm = self.menuBar().addMenu("&Print")
+        pm.addAction(act("Print settings…", self.print_settings, "Ctrl+Shift+P",
+                         "Which side faces up, casting shrinkage, minimum wall, slicer"))
+        pm.addAction(act("Print check", self.print_check, "Ctrl+Shift+K"))
+        pm.addAction(self.send_action)
+        pm.addSeparator()
+        for label, fmt in (("Export 3MF…", "3mf"), ("Export STL…", "stl"), ("Export STEP…", "step")):
+            pm.addAction(act(label, lambda _=False, f=fmt: self.export(f)))
+        pm.addAction(act("Open in viewer", self.open_in_viewer, tip="Open the print file in your default 3D viewer"))
 
     # ---- origin setup: the first step for every new drawing
     def _build_origin_banner(self) -> QWidget:
@@ -2584,6 +2627,7 @@ class MainWindow(QMainWindow):
         self.dirty = False
         self.shape = None
         self.relief_mesh = None
+        self._pmesh = None
         self.canvas.project = self.project
         self._step_status.clear()
         self._cur_view = self.project.views[0].id if self.project.views else None
@@ -2975,6 +3019,8 @@ class MainWindow(QMainWindow):
         self._thread = None
         self.build_action.setEnabled(True)
         self.preview.show_issues(issues)
+        self._build_issues = list(issues)
+        self._pmesh = None
         self._step_status = {r.step_id: ("✓ reused" if r.cached else "✓ built") for r in steps}
         self._refresh_tree()
         if shape is None:
@@ -3006,32 +3052,153 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentWidget(self.preview)
         self.statusBar().showMessage(text)
 
-    def export(self, fmt: str):
+    def _need_model(self, what: str) -> bool:
         if self.shape is None:
-            QMessageBox.information(self, "Export", "Build the model first (Build 3D model).")
+            QMessageBox.information(self, what, "Build the model first (Build 3D model).")
+            return False
+        return True
+
+    def _print_mesh(self):
+        """The clean print mesh of the current build (made once per build)."""
+        if self._pmesh is None:
+            from .printprep import print_mesh
+            self._pmesh = print_mesh(self.shape, self.relief_mesh, self.project.settings.stl_tolerance)
+        return self._pmesh
+
+    def _part_name(self) -> str:
+        return os.path.basename(os.path.splitext(self.project.path or "part")[0].replace(".sketchcad", ""))
+
+    def export(self, fmt: str | None):
+        if not self._need_model("Export"):
             return
         base = os.path.splitext(self.project.path or "part")[0].replace(".sketchcad", "")
-        p, _ = QFileDialog.getSaveFileName(self, f"Export {fmt.upper()}", f"{base}.{fmt}",
-                                           "STL mesh (*.stl)" if fmt == "stl" else "STEP solid (*.step *.stp)")
+        filters = {"3mf": "3MF print file (*.3mf)", "stl": "STL mesh (*.stl)", "step": "STEP solid (*.step *.stp)"}
+        order = [fmt] + [k for k in filters if k != fmt] if fmt else ["3mf", "stl", "step"]
+        p, chosen = QFileDialog.getSaveFileName(self, "Export", f"{base}.{order[0]}",
+                                                ";;".join(filters[k] for k in order))
         if not p:
             return
+        if not p.lower().endswith((".3mf", ".stl", ".step", ".stp")):
+            p += "." + next(k for k in filters if filters[k] == chosen)
         from .geometry import export
+        QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            export(self.shape, p, tolerance=self.project.settings.stl_tolerance, relief_mesh=self.relief_mesh)
-            msg = f"Exported {p}"
-            if fmt == "step" and self.relief_mesh is not None:
-                msg += " (STEP can't hold the depth-map relief: it is the model without it; use STL for the relief)"
-            self.statusBar().showMessage(msg, 10000)
+            if p.lower().endswith((".step", ".stp")):
+                export(self.shape, p)
+                msg = f"Exported {p}"
+                if self.relief_mesh is not None:
+                    msg += " (STEP can't hold the depth-map relief: it is the model without it; use 3MF or STL)"
+            else:
+                pe = self._write_print_file(p)
+                msg = f"Exported {p}: {self._print_summary(pe)}"
+            self.statusBar().showMessage(msg, 15000)
         except Exception as ex:
             QMessageBox.critical(self, "Export failed", str(ex))
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def _write_print_file(self, path: str):
+        from .printprep import export_print
+        return export_print(self.shape, self.relief_mesh, path, self.project.print,
+                            self.project.settings.stl_tolerance, self._part_name(), pm=self._print_mesh())
+
+    @staticmethod
+    def _print_summary(pe) -> str:
+        t = (f"{pe.size[0]:.2f} × {pe.size[1]:.2f} × {pe.size[2]:.2f} mm on the plate, {pe.orient}, "
+             f"{pe.triangles:,} triangles")
+        if pe.scale != 1:
+            t += f", scaled up {100 * (pe.scale - 1):.2f} % for shrinkage"
+        return t
+
+    def print_settings(self):
+        from .print_ui import PrintDialog
+        dlg = PrintDialog(self, self.project.print)
+        if dlg.exec() == QDialog.Accepted:
+            dlg.apply(self.project.print)
+            self._mark_dirty()
+
+    def print_check(self, quiet: bool = False):
+        """Closed mesh, loose pieces and walls thinner than the minimum; thin areas turn red."""
+        if not self._need_model("Print check"):
+            return None
+        from .advisor import Issue
+        from .printprep import thin_walls
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        self.statusBar().showMessage("Print check: looking for thin walls…")
+        QApplication.processEvents()
+        try:
+            pm = self._print_mesh()
+            rep = thin_walls(pm, self.project.print.min_wall)
+        except Exception as ex:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Print check", f"The print check failed: {ex}")
+            return None
+        QApplication.restoreOverrideCursor()
+        issues = []
+        issues.append(Issue("info" if pm.closed else "warning", "Print",
+                            "The mesh is closed and solid: it will slice without repairs." if pm.closed else
+                            "The mesh isn't a closed solid; most slicers repair it, but check the result."))
+        for n in pm.notes:
+            issues.append(Issue("warning", "Print", n))
+        if pm.removed:
+            issues.append(Issue("info", "Print", f"{pm.removed} empty sliver(s) where surfaces just touch "
+                                                 "are left out of the print file."))
+        issues.append(Issue("warning" if rep.areas else "info", "Print", rep.summary()))
+        self.preview.show_issues(issues + self._build_issues)
+        self.preview.set_highlight(rep if rep.areas else None)
+        self.tabs.setCurrentWidget(self.preview)
+        msg = rep.summary().split(". They")[0]
+        self.statusBar().showMessage(f"Print check: {msg}", 15000)
+        return rep
+
+    def send_to_slicer(self):
+        if not self._need_model("Send to slicer"):
+            return
+        from .print_ui import PrintDialog, detected_slicers, saved_slicer
+        from .printprep import launch
+        sl = saved_slicer()
+        if sl is None:
+            found = detected_slicers()
+            if len(found) == 1:
+                sl = found[0]
+            else:
+                QMessageBox.information(self, "Send to slicer",
+                                        "Pick the slicer to use (it's remembered), then send again."
+                                        if found else "No slicer was found on this computer. Choose its "
+                                        "program file with 'Other program…' (an AppImage works too).")
+                dlg = PrintDialog(self, self.project.print)
+                if dlg.exec() != QDialog.Accepted:
+                    return
+                dlg.apply(self.project.print)
+                self._mark_dirty()
+                sl = saved_slicer()
+                if sl is None:
+                    return
+        fmt = self.project.print.format if self.project.print.format in ("3mf", "stl") else "3mf"
+        folder = os.path.dirname(os.path.abspath(self.project.path)) if self.project.path else tempfile.gettempdir()
+        path = os.path.join(folder, f"{self._part_name()}-print.{fmt}")
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            pe = self._write_print_file(path)
+        except Exception as ex:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Send to slicer", f"Couldn't write the print file: {ex}")
+            return
+        QApplication.restoreOverrideCursor()
+        rep = self.print_check()
+        try:
+            launch(sl[1], path)
+        except OSError as ex:
+            QMessageBox.critical(self, "Send to slicer", f"Couldn't start {sl[0]}: {ex}\n\nThe file is at {path}")
+            return
+        warn = f"  ·  {rep.areas} thin area(s) shown in red" if rep and rep.areas else ""
+        self.statusBar().showMessage(f"Sent to {sl[0]}: {path}  ·  {self._print_summary(pe)}{warn}", 20000)
 
     def open_in_viewer(self):
-        if self.shape is None:
-            QMessageBox.information(self, "Open in viewer", "Build the model first.")
+        if not self._need_model("Open in viewer"):
             return
-        from .geometry import export
-        p = os.path.join(tempfile.gettempdir(), "sketchcad_preview.stl")
-        export(self.shape, p, relief_mesh=self.relief_mesh)
+        p = os.path.join(tempfile.gettempdir(), f"sketchcad_preview.{self.project.print.format}")
+        self._write_print_file(p)
         subprocess.Popen(["xdg-open", p])
 
     # ---- panel layout

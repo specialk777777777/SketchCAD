@@ -198,12 +198,27 @@ class Settings:
     min_area_frac: float = 0.002   # ignore drawn blobs smaller than this fraction of the image
 
 
+PRINT_ORIENTS = ("as drawn (top up)", "upside down", "front up (on its back)", "back up (on its face)",
+                 "right side up", "left side up", "auto (largest flat side down)")
+
+
+@dataclass
+class PrintSettings:
+    """How the model goes to the printer (STL, 3MF, Send to slicer). STEP stays as modelled."""
+    orient: str = "as drawn (top up)"   # see PRINT_ORIENTS: which side of the model faces up
+    shrink_pct: float = 0.0             # scale up by this % to make up for casting shrinkage
+    min_wall: float = 0.6               # mm: the print check flags anything thinner
+    format: str = "3mf"                 # file handed to the slicer: "3mf" or "stl"
+    on_plate: bool = True               # move the part onto the build plate (lowest point z = 0)
+
+
 @dataclass
 class Project:
     views: list[View] = field(default_factory=list)
     units: str = "mm"
     settings: Settings = field(default_factory=Settings)
     steps: list[Step] = field(default_factory=lambda: [Step()])
+    print: PrintSettings = field(default_factory=PrintSettings)
     path: Optional[str] = None  # where the project file lives (not saved)
 
     # ---- lookups
@@ -221,7 +236,7 @@ class Project:
     def to_json(self) -> dict:
         base = os.path.dirname(os.path.abspath(self.path)) if self.path else None
         out = {"version": 3, "units": self.units, "settings": asdict(self.settings),
-               "steps": [asdict(s) for s in self.steps], "views": []}
+               "steps": [asdict(s) for s in self.steps], "print": asdict(self.print), "views": []}
         for v in self.views:
             d = asdict(v)
             if base:
@@ -277,4 +292,7 @@ class Project:
         settings = Settings(**{k: v for k, v in data.get("settings", {}).items() if k in sknown})
         tknown = set(Step.__dataclass_fields__)
         steps = [Step(**{k: v for k, v in sd.items() if k in tknown}) for sd in data.get("steps", [])] or [Step()]
-        return cls(views=views, units=data.get("units", "mm"), settings=settings, steps=steps, path=path)
+        pknown = set(PrintSettings.__dataclass_fields__)
+        pset = PrintSettings(**{k: v for k, v in data.get("print", {}).items() if k in pknown})
+        return cls(views=views, units=data.get("units", "mm"), settings=settings, steps=steps, print=pset,
+                   path=path)
