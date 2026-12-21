@@ -158,7 +158,7 @@ class PathCurve:
     polyline with arc length, oriented as the module docstring says."""
 
     def __init__(self, pv, warnings: list[str]):
-        from .geometry import AXIS_VEC, _faired, segments_wire
+        from .geometry import AXIS_VEC, segments_wire
         self.pv = pv
         right, up, nrm = (AXIS_VEC[a] for a in pv.frame)
         self.right, self.up, self.nrm = right, up, nrm

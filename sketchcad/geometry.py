@@ -1067,6 +1067,81 @@ def clear_cache(project: Project | None = None):
                 os.remove(os.path.join(d, fn))
 
 
+# ----------------------------------------------------------------------------- placing steps
+def step_transforms(project: Project, st: Step, warnings: list[str] | None = None) -> list[np.ndarray]:
+    """4x4 transforms (model mm) for each copy of a step's body: its rotation and move, then the
+    repeat around an axis or along a path."""
+    def rot(axis, deg):
+        a = math.radians(deg)
+        k = np.asarray(axis, float) / np.linalg.norm(axis)
+        K = np.array([[0, -k[2], k[1]], [k[2], 0, -k[0]], [-k[1], k[0], 0]])
+        M = np.eye(4)
+        M[:3, :3] = np.eye(3) + math.sin(a) * K + (1 - math.cos(a)) * K @ K
+        return M
+
+    def move(v):
+        M = np.eye(4)
+        M[:3, 3] = v
+        return M
+
+    rx, ry, rz = (list(st.rotate) + [0, 0, 0])[:3]
+    base = move(st.offset) @ rot((0, 0, 1), rz) @ rot((0, 1, 0), ry) @ rot((1, 0, 0), rx)
+    n = max(1, int(st.copies))
+    if st.repeat in ("around X", "around Y", "around Z") and n > 1:
+        ax = AXIS_VEC[st.repeat[-1]]
+        if abs(st.span) >= 360 - 1e-9:
+            angs = [360.0 * k / n for k in range(n)]
+        else:
+            angs = list(np.linspace(-st.span / 2, st.span / 2, n))
+        return [rot(ax, a) @ base for a in angs]
+    if st.repeat == "along path" and n >= 1:
+        pv = project.view_by_id(st.repeat_path)
+        if pv is None or pv.kind != "path":
+            if warnings is not None:
+                warnings.append(f"{st.name}: 'repeat along path' needs a path drawing; pick one in the step's settings.")
+            return [base]
+        from .sweep import PathCurve
+        try:
+            pp = prepare(project, [pv])[0]
+            pc = PathCurve(pp, [])
+        except Exception as ex:
+            if warnings is not None:
+                warnings.append(f"{st.name}: couldn't read the path for the repeat ({ex}).")
+            return [base]
+        fr = [k / n for k in range(n)] if pc.closed else (list(np.linspace(0, 1, n)) if n > 1 else [0.0])
+        _, T0, _ = pc.frame_at(fr[0])
+        out = []
+        for f in fr:
+            P, T, _ = pc.frame_at(f)
+            M = move(P)
+            if st.path_align:
+                ang = math.degrees(math.atan2(np.cross(T0, T) @ pc.nrm, T0 @ T))
+                M = M @ rot(pc.nrm, ang)
+            out.append(M @ base)
+        return out
+    return [base]
+
+
+def _apply_tf(shape: cq.Shape, M: np.ndarray) -> cq.Shape:
+    if np.allclose(M, np.eye(4)):
+        return shape
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+    from OCP.gp import gp_Trsf
+    t = gp_Trsf()
+    t.SetValues(*[float(x) for x in M[:3, :].reshape(-1)])
+    return cq.Shape.cast(BRepBuilderAPI_Transform(shape.wrapped, t, True).Shape())
+
+
+def place_step_body(project: Project, st: Step, body: cq.Shape, warnings: list[str]) -> cq.Shape:
+    """The step's body turned, moved and repeated as the step says (one shape)."""
+    tfs = step_transforms(project, st, warnings)
+    copies = [_apply_tf(body, M) for M in tfs]
+    if len(copies) == 1:
+        return copies[0]
+    out = copies[0].fuse(*copies[1:]).clean()
+    return out
+
+
 # ----------------------------------------------------------------------------- build
 def build_report(project: Project, upto: str | None = None, progress=None) -> BuildResult:
     """Build step by step. upto = a step id to stop after (for 'build to here').
@@ -1109,8 +1184,7 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
         # A fresh copy: a body straight out of earlier booleans can carry adjusted tolerances that
         # make the next boolean silently lose material.
         body = body.copy()
-        if any(abs(o) > 0 for o in st.offset):
-            body = body.translate(cq.Vector(*st.offset))
+        body = place_step_body(project, st, body, all_warnings)
         if model is None:
             if st.op != "add":
                 all_warnings.append(f"{st.name}: the first step can only add material; treated as 'add'.")

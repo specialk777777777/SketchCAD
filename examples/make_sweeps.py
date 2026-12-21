@@ -3,6 +3,8 @@
   twisted.sketchcad.json  a ring of square wire, twisted two full turns: closed path (the wire's
                           centre line, Ø 19 mm) + a 1.8 mm square profile with rounded corners
   bypass.sketchcad.json   an open S-shaped wire that tapers to 40 %: open path + round profile
+  beaded.sketchcad.json   a round-wire ring (sweep) with 20 beads repeated along the same path,
+                          each sitting on the outside of the wire (step 2: repeat along path)
   shank.sketchcad.json    a ring whose shank is wide on top and slim underneath: closed path on
                           the finger hole + two profiles placed with section lines (0 % and 50 %)
 
@@ -18,7 +20,7 @@ import numpy as np
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.dirname(__file__))
 from make_ring_example import ellipse_pts, paper, rect_pts, stroke  # noqa: E402
-from sketchcad.model import Dimension, Project, View  # noqa: E402
+from sketchcad.model import Dimension, Project, Step, View  # noqa: E402
 
 
 def rounded_rect(cx, cy, w, h, r, n=24):
@@ -89,9 +91,33 @@ def shank(out):
     Project([path, *profs]).save(f"{out}/shank.sketchcad.json")
 
 
+def beaded(out):
+    band, beads = Step("Wire band"), Step("Beads", repeat="along path", copies=20)
+    img = paper()
+    c, R = 450, 300
+    stroke(img, ellipse_pts(c, c, R, R))
+    path = View(save(out, "beaded_path", img), "path", "Band centre line", section_plane="front", origin=[c, c],
+                step=band.id, dimensions=[Dimension(c - R, c, c + R, c, 18.5, "d", "centre line")])
+    beads.repeat_path = path.id
+    img = paper()
+    stroke(img, ellipse_pts(450, 450, 150, 150))
+    prof = View(save(out, "beaded_wire", img), "section", "Wire", section_plane="side", section_mode="sweep",
+                parent=path.id, step=band.id, dimensions=[Dimension(300, 450, 600, 450, 1.5, "d", "wire")])
+    # A bead: a circle spun about its upright diameter (a ball), its origin 0.9 mm below its centre
+    # so it sits on the outside of the wire once it's carried along the band's centre line.
+    img = paper()
+    stroke(img, ellipse_pts(450, 450, 200, 200))
+    cv2.line(img, (450, 150), (450, 750), 150, 1)
+    bead = View(save(out, "beaded_bead", img), "section", "Bead", section_plane="front", section_mode="revolve",
+                axis=[450, 150, 450, 750], origin=[450, 450 + 0.9 * 200 / 1.0], step=beads.id,
+                dimensions=[Dimension(250, 450, 650, 450, 2.0, "d", "bead")])
+    Project([path, prof, bead], steps=[band, beads]).save(f"{out}/beaded.sketchcad.json")
+
+
 def main(out):
     os.makedirs(out, exist_ok=True)
     twisted(out)
+    beaded(out)
     bypass(out)
     shank(out)
     print("wrote", out)

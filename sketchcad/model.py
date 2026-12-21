@@ -41,6 +41,8 @@ SYMMETRY_MODES = ("none", "left-right", "top-bottom", "both")
 BLEND_MODES = ("catmull-rom", "smoothstep", "linear")
 # How a step combines with the model built so far.
 STEP_OPS = ("add", "cut", "intersect")
+# Copies of a step's body: none, evenly around a model axis through the origin, or along a path drawing.
+REPEAT_MODES = ("none", "around X", "around Y", "around Z", "along path")
 # Dimension kinds:
 #   h  horizontal distance between the two points       v  vertical distance
 #   a  straight (aligned) distance                      d  diameter: points on opposite sides
@@ -193,6 +195,16 @@ class Step:
     enabled: bool = True
     offset: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     id: str = field(default_factory=new_id)
+    # Turn the body about the origin (degrees about X, then Y, then Z), before it is moved.
+    rotate: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    # Repeat: copies (including the original) spread over `span` degrees around the axis (360 =
+    # all the way round, evenly; less = centred on where it was drawn), or along a path drawing
+    # (`repeat_path` = its id): each copy's origin lands on the path, turned with it if path_align.
+    repeat: str = "none"
+    copies: int = 6
+    span: float = 360.0
+    repeat_path: str = ""
+    path_align: bool = True
 
 
 @dataclass

@@ -3,7 +3,7 @@
 Turn hand-drawn views of a part (front, side, top, sections) into a real 3D CAD model.
 You photograph or scan your drawings, mark the important sizes on top of them, and SketchCAD
 builds a solid that hits those sizes exactly and takes the rest of the shape from your lines.
-Exports **STL** (printing) and **STEP** (any CAD program).
+Exports print-ready **3MF** and **STL** (straight to your slicer) and **STEP** (any CAD program).
 
 ![Ring example: four sketches in, one 3D ring out](docs/ring_demo.png)
 
@@ -12,6 +12,8 @@ Exports **STL** (printing) and **STEP** (any CAD program).
 ![Signet ring built in three steps: band, head, stone seat cut](docs/signet_demo.png)
 
 ![Before and after fair NURBS fitting: the same drawings, rendered in polished gold and with reflection stripes](docs/smooth_demo.png)
+
+![Sweeps: profile drawings carried along path drawings, and beads repeated along a path](docs/sweep_demo.png)
 
 ## Install (Fedora)
 
@@ -122,7 +124,8 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
    every station, `smoothstep` eases in and out of each, `linear` changes evenly), smooth or ruled
    loft surfaces, number of loft steps, rounding every edge, STL accuracy, and how small a shape
    counts as a speck.
-7. **Build 3D model**, look at the **3D model** tab, then **Export STL** / **Export STEP**.
+7. **Build 3D model**, look at the **3D model** tab, then **Print check** and **Send to slicer**
+   (see *Printing* below), or **Export…** (Ctrl+E) for a 3MF, STL or STEP file.
 8. In a dimension, **Ring size** turns a US, UK or EU ring size into the inner diameter.
 9. **Save** keeps everything (images are referenced by path) in a `.json` project file.
    **File ▸ Open recent** lists the last ten projects.
@@ -206,6 +209,82 @@ keeps its full height on the slopes. Works with both mappings.
 
 `python examples/make_wrapped_band.py examples/wrapped` makes both bands above.
 
+### Sweeps: one drawing carried along another
+
+A **path** drawing (Kind: *path*) is a single line, drawn in the plane you pick under *Section
+plane* (front, side or top). It can be open (a wire, a bypass shank, a curl of filigree) or closed
+(a ring's circumference, a bezel's outline). Draw it as one stroke: SketchCAD follows the middle
+of the line, ignoring small flicks off it. The drawing shows the traced line in green, with a red
+dot at its start.
+
+A **profile** is a section drawing with *Section makes* = **sweep**. It is carried along the path:
+
+- the profile's **origin** rides on the path (mark it with the Origin tool; unmarked, the middle
+  of the outline does). For a ring shank drawn on the finger hole, mark the bottom middle of the
+  profile; for a wire whose centre line you drew, leave it in the middle;
+- the profile's horizontal runs across the path's plane; its top points away from the path, to
+  the left of travel, which on a closed path is **outward**. So a shank profile is drawn upright,
+  with the outside of the ring at the top;
+- **several profiles** blend along the path (with the loft blending from Model settings). Place
+  each one with a **Section line** on the path drawing (or type its *Path station*: % of the
+  length from the start; a closed path starts at 12 o'clock and runs clockwise);
+- on the path drawing, **Twist** turns the profile over the whole path (rope and twisted wire; a
+  closed path takes whole turns), **Taper to** sets its size at the end (a closed path: at the far
+  side, halfway round);
+- a profile with holes makes a tube.
+
+One profile with no twist or taper is swept exactly along the fitted path curve (sharp corners of
+the path stay mitred, like a bezel); otherwise the profiles are placed at many stations and lofted.
+The swept body goes into its step like any other: other drawings in the step still trim it.
+
+### Repeat and turn a step
+
+In a step's settings:
+
+- **Turn about X / Y / Z** rotates the step's body about the origin (before *Move*), so a head,
+  a prong or a motif can be tilted.
+- **Repeat around X / Y / Z**: **Copies** of the body spread around that axis through the origin,
+  **Spread over** 360° (evenly all the way round) or less (centred on where it was drawn: five
+  prongs over 120°). Prongs, halos, petals, gallery openings (as a cut step).
+- **Repeat along path**: each copy's origin is placed along a path drawing (any step's), evenly;
+  *Turn each copy with the path* keeps every copy at the same angle to the path as the first.
+  Beads, links, scallops, a row of stone seats (as a cut step).
+
+### Stamping one drawing onto another
+
+**Stamp a drawing…** in the *Depth maps* box turns a line drawing (a monogram, a motif, a pierced
+pattern) into a depth map: either its **filled shapes** (closed outlines, inner ones as holes) or
+**its lines**. It is placed over the selected view and applied like any depth map, but only the
+drawn shapes change the model:
+
+- *Height* raises them (a raised monogram or wire lines);
+- *Height* 0 and a negative *Offset* engraves them to that depth;
+- *Invert* plus *Cut through below* 0.5 cuts them right through (openwork);
+- *Wrap* puts them around a band.
+
+### Printing
+
+- **Print check** (Print menu or toolbar) looks at the model the way the printer will: whether
+  the mesh is a closed solid (it always is after a normal build), whether it is several loose
+  pieces, and every wall, wire or fin **thinner than the minimum wall** in Print settings. Thin
+  areas turn **red** on the model and the thinnest is measured. Sharp outside corners aren't
+  counted as thin.
+- **Send to slicer** (Ctrl+P) writes a print file next to the project (`name-print.3mf`) and
+  opens it in your slicer. PrusaSlicer, OrcaSlicer, Bambu Studio, SuperSlicer, Cura, Lychee and
+  CHITUBOX are found on their own (installed, Flatpak, or an AppImage in `~/Applications`,
+  `~/Downloads` or `~/bin`); any other program can be picked in Print settings.
+- **Print settings** (Ctrl+Shift+P):
+  - **Facing up**: which side of the model faces up on the plate, or *auto* for the side with
+    the largest flat face to stand on;
+  - **Shrinkage**: scales the print up by that % so it comes out true size after casting;
+  - **Minimum wall** for the print check (casting usually needs 0.5 to 0.8 mm);
+  - **Slicer file**: 3MF (carries its units, so nothing arrives 25.4× too big or small) or STL;
+  - the part is put on the plate (lowest point at height 0), centred.
+- 3MF and STL files are one clean, closed mesh, depth-map relief included; slivers left where two
+  surfaces just touch are dropped. The mesh follows the true surface within the **STL accuracy**
+  in Model settings (0.01 mm by default). STEP stays exactly as modelled (no turning, no
+  shrinkage, no depth maps).
+
 ### How views are oriented
 
 | View | Image right | Image up | Looks along |
@@ -269,15 +348,17 @@ If you drew a view mirrored (e.g. a left side view), tick **Mirror left/right**.
   it finely for its size, so what you see is the surface itself rather than its triangles.
 - **STEP** holds the exact surfaces (planes, cylinders, NURBS), with no triangles at all: use it
   for MatrixGold, Rhino, Fusion and the like, or for any further CAD work.
-- **STL** is cut into triangles within the **STL accuracy** in Model settings (0.01 mm by
-  default) and no more than about 3 degrees apart, which is finer than casting resin or wax
-  printers resolve. Lower the accuracy value for an even finer mesh (bigger file).
+- **3MF / STL** are cut into triangles within the **STL accuracy** in Model settings (0.01 mm by
+  default, measured in mm everywhere: earlier versions let curved faces come out up to ten times
+  coarser than that), which is finer than casting resin or wax printers resolve. Lower the
+  accuracy value for an even finer mesh (bigger file).
 
 ### Command line
 
 ```bash
-python -m sketchcad build myring.sketchcad.json -o ring.stl -o ring.step
+python -m sketchcad build myring.sketchcad.json -o ring.3mf -o ring.step --check
 python examples/make_ring_example.py examples/ring   # generate the demo drawings above
+python examples/make_sweeps.py examples/sweeps        # the sweep and repeat examples
 ```
 
 ## Limits of this first version
@@ -294,9 +375,8 @@ python examples/make_ring_example.py examples/ring   # generate the demo drawing
   round every edge, and the model is shown unrounded with a warning.
 - Dimensions set lengths along an axis; angles, radii and diameters-as-circles aren't separate
   dimension types yet (draw a diameter as a straight dimension across the circle).
-- Depth maps are projected straight along one view direction, so on steep sides (a ring
-  band's flanks seen from the top) the pattern stretches. Wrapping a map around a band isn't
-  built yet.
+- A path is flat: it lies in the front, side or top plane. A path that climbs in 3D (a coil)
+  isn't possible yet.
 
 ## Development
 

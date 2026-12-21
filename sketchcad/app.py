@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QInputDialog,
                                QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
-from .model import (BLEND_MODES, FIT_MODES, SECTION_MODES, SECTION_PLANES, STEP_OPS, SYMMETRY_MODES,
+from .model import (BLEND_MODES, FIT_MODES, REPEAT_MODES, SECTION_MODES, SECTION_PLANES, STEP_OPS, SYMMETRY_MODES,
                     VIEW_KINDS,
                     Dimension, Project, Relief, Settings, Step, View)
 from .curves import fit_outline
@@ -1825,6 +1825,45 @@ class MainWindow(QMainWindow):
         f.addRow(self.s_enabled)
         for ax, sp in zip("XYZ", self.s_off):
             f.addRow(f"Move {ax}", sp)
+        self.s_rot = []
+        for ax in "XYZ":
+            sp = QDoubleSpinBox()
+            sp.setRange(-360, 360)
+            sp.setDecimals(2)
+            sp.setSuffix("°")
+            sp.setToolTip(f"Turn this step's body about the {ax} axis through the origin (before Move)")
+            sp.valueChanged.connect(self.on_step_props)
+            self.s_rot.append(sp)
+            f.addRow(f"Turn about {ax}", sp)
+        self.s_repeat = QComboBox()
+        self.s_repeat.addItems(REPEAT_MODES)
+        self.s_repeat.setToolTip("Copies of this step's body:\n"
+                                 "around X/Y/Z: spread around that axis through the origin (prongs, halos, petals)\n"
+                                 "along path: each copy's origin placed along a path drawing (beads, links, motifs)")
+        self.s_copies = QSpinBox()
+        self.s_copies.setRange(1, 500)
+        self.s_copies.setToolTip("How many copies in all, the original included")
+        self.s_span = QDoubleSpinBox()
+        self.s_span.setRange(-360, 360)
+        self.s_span.setDecimals(1)
+        self.s_span.setSuffix("°")
+        self.s_span.setToolTip("360 = evenly all the way round. Less = spread over that angle, centred on\n"
+                               "where the body was drawn (e.g. 5 prongs over 120° across the top)")
+        self.s_path = QComboBox()
+        self.s_path.setToolTip("The path drawing the copies follow (a drawing of Kind 'path', any step)")
+        self.s_align = QCheckBox("Turn each copy with the path")
+        self.s_align.setToolTip("On: copies turn to follow the path, as the first one sits at its start.\n"
+                                "Off: every copy keeps the drawn orientation.")
+        for wd in (self.s_copies, self.s_span):
+            wd.valueChanged.connect(self.on_step_props)
+        for wd in (self.s_repeat, self.s_path):
+            wd.currentIndexChanged.connect(self.on_step_props)
+        self.s_align.toggled.connect(self.on_step_props)
+        f.addRow("Repeat", self.s_repeat)
+        f.addRow("Copies", self.s_copies)
+        f.addRow("Spread over", self.s_span)
+        f.addRow("Along path", self.s_path)
+        f.addRow(self.s_align)
         hint = QLabel("Each step's drawings make one body, which is added to, cut from or intersected with "
                       "the steps above it. Mark the model's centre with the Origin tool on each drawing so "
                       "steps line up; use Move only for a final nudge. Changing a step rebuilds only that "
@@ -2016,9 +2055,14 @@ class MainWindow(QMainWindow):
         b_add = QPushButton("Add depth map…")
         b_add.setToolTip("A grayscale image: white = high, black = low (e.g. from your depth mapper)")
         b_add.clicked.connect(self.add_relief)
+        b_stamp = QPushButton("Stamp a drawing…")
+        b_stamp.setToolTip("Use a line drawing (a monogram, a motif, a cut-out pattern) as a depth map:\n"
+                           "its filled shapes or its lines are raised, engraved or cut through, like any depth map")
+        b_stamp.clicked.connect(self.add_stamp)
         b_del = QPushButton("Remove")
         b_del.clicked.connect(self.remove_relief)
         row.addWidget(b_add)
+        row.addWidget(b_stamp)
         row.addWidget(b_del)
         lay.addLayout(row)
 
@@ -2253,6 +2297,69 @@ class MainWindow(QMainWindow):
         self.canvas.draw_reliefs()
         self._mark_dirty()
 
+    def add_stamp(self):
+        """A drawing turned into a depth map (white = the drawn shapes, or the lines), placed over
+        this view like any depth map: raise it, engrave it (negative offset) or cut it through."""
+        v = self.current
+        if v is None:
+            return
+        if v.kind not in ("front", "side", "top"):
+            QMessageBox.information(self, "Stamp", "Stamps go on a front, side or top view, like depth maps.")
+            return
+        others = [x for x in self.project.views if x is not v]
+        labels = [f"{x.name or os.path.basename(x.image_path)}  (a drawing in this project)" for x in others]
+        labels.append("An image file…")
+        choice, ok = QInputDialog.getItem(self, "Stamp a drawing", "Which drawing?", labels, len(labels) - 1, False)
+        if not ok:
+            return
+        if choice == labels[-1]:
+            src, _ = QFileDialog.getOpenFileName(self, "Drawing to stamp", os.path.dirname(v.image_path),
+                                                 "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp)")
+            if not src:
+                return
+            sview = View(src, "reference")
+        else:
+            sview = others[labels.index(choice)]
+        how, ok = QInputDialog.getItem(self, "Stamp a drawing", "What should stand out?",
+                                       ["The shapes, filled in (closed outlines; inner ones are holes)",
+                                        "The lines themselves (line engraving or raised wire lines)"], 0, False)
+        if not ok:
+            return
+        from .silhouette import fill_ink, view_ink
+        gray = cv2.imread(sview.image_path, cv2.IMREAD_GRAYSCALE)
+        if gray is None:
+            QMessageBox.warning(self, "Stamp", f"Couldn't read {sview.image_path}")
+            return
+        if how.startswith("The shapes"):
+            m = fill_ink(sview, view_ink(sview, gray)[0], gray.shape)
+        else:
+            ink, f = view_ink(sview, gray)
+            m = cv2.resize(ink, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR) if f < 1 else ink
+        ys, xs = np.nonzero(m)
+        if len(xs) == 0:
+            QMessageBox.warning(self, "Stamp", "No shapes found in that drawing. Try a crop or 'Close gaps' on it.")
+            return
+        pad = 8
+        x0, x1 = max(0, xs.min() - pad), min(m.shape[1], xs.max() + pad + 1)
+        y0, y1 = max(0, ys.min() - pad), min(m.shape[0], ys.max() + pad + 1)
+        m = m[y0:y1, x0:x1]
+        # Smooth the pixel steps off the edge (a 1-2 px ramp): the relief's walls come out clean.
+        m = cv2.GaussianBlur(m, (0, 0), 1.0)
+        folder = os.path.dirname(os.path.abspath(self.project.path)) if self.project.path else os.path.dirname(v.image_path)
+        base = os.path.splitext(os.path.basename(sview.image_path))[0]
+        out = os.path.join(folder, f"{base}-stamp.png")
+        k = 1
+        while os.path.exists(out):
+            k += 1
+            out = os.path.join(folder, f"{base}-stamp{k}.png")
+        # White shapes, and the same shapes as the alpha channel: outside them the model is left alone.
+        cv2.imwrite(out, cv2.merge([m, m, m, m]))
+        self._add_relief_file(v, out)
+        self.current_relief.blur = 0.5
+        self.statusBar().showMessage("Stamp added: place it, then Apply. Height raises the shapes; to engrave "
+                                     "them set Height 0 and Offset to minus the depth (e.g. −0.3); Invert plus "
+                                     "'Cut through below' 0.5 cuts them right through (openwork).", 15000)
+
     def add_relief(self):
         v = self.current
         if v is None:
@@ -2265,6 +2372,9 @@ class MainWindow(QMainWindow):
                                            "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp)")
         if not p:
             return
+        self._add_relief_file(v, p)
+
+    def _add_relief_file(self, v: View, p: str):
         r = Relief(p, name=os.path.splitext(os.path.basename(p))[0])
         v.reliefs.append(r)
         self._refresh_reliefs(len(v.reliefs) - 1)
@@ -2519,14 +2629,29 @@ class MainWindow(QMainWindow):
             self.canvas.show_view(None)
             self.side_stack.setCurrentIndex(1)
             st = self.current_step
-            for wd in (self.s_name, self.s_op, self.s_enabled, *self.s_off):
+            step_w = (self.s_name, self.s_op, self.s_enabled, *self.s_off, *self.s_rot, self.s_repeat,
+                      self.s_copies, self.s_span, self.s_path, self.s_align)
+            for wd in step_w:
                 wd.blockSignals(True)
             self.s_name.setText(st.name)
             self.s_op.setCurrentText(st.op)
             self.s_enabled.setChecked(st.enabled)
             for sp, val in zip(self.s_off, st.offset):
                 sp.setValue(val)
-            for wd in (self.s_name, self.s_op, self.s_enabled, *self.s_off):
+            for sp, val in zip(self.s_rot, st.rotate):
+                sp.setValue(val)
+            self.s_repeat.setCurrentText(st.repeat)
+            self.s_copies.setValue(st.copies)
+            self.s_span.setValue(st.span)
+            self.s_path.clear()
+            self.s_path.addItem("—", "")
+            for pv in self.project.views:
+                if pv.kind == "path":
+                    self.s_path.addItem(pv.name or os.path.basename(pv.image_path), pv.id)
+            self.s_path.setCurrentIndex(max(0, self.s_path.findData(st.repeat_path)))
+            self.s_align.setChecked(st.path_align)
+            self._sync_step_ui()
+            for wd in step_w:
                 wd.blockSignals(False)
             self._set_panel_enabled(True)
 
@@ -2593,11 +2718,25 @@ class MainWindow(QMainWindow):
         st.op = self.s_op.currentText()
         st.enabled = self.s_enabled.isChecked()
         st.offset = [sp.value() for sp in self.s_off]
+        st.rotate = [sp.value() for sp in self.s_rot]
+        st.repeat = self.s_repeat.currentText()
+        st.copies = self.s_copies.value()
+        st.span = self.s_span.value()
+        st.repeat_path = self.s_path.currentData() or ""
+        st.path_align = self.s_align.isChecked()
+        self._sync_step_ui()
         self._mark_dirty()
         it = self.tree.currentItem()
         if it is not None and it.data(0, Qt.UserRole)[0] == "step":
             i = self.project.steps.index(st)
             it.setText(0, f"{i + 1}. {st.name}  [{st.op}]{'' if st.enabled else '  (off)'}")
+
+    def _sync_step_ui(self):
+        r = self.s_repeat.currentText()
+        self.s_copies.setEnabled(r != "none")
+        self.s_span.setEnabled(r.startswith("around"))
+        self.s_path.setEnabled(r == "along path")
+        self.s_align.setEnabled(r == "along path")
 
     def clear_cache(self):
         from .geometry import clear_cache
