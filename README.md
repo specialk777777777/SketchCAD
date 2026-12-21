@@ -15,6 +15,8 @@ Exports print-ready **3MF** and **STL** (straight to your slicer) and **STEP** (
 
 ![Sweeps: profile drawings carried along path drawings, and beads repeated along a path](docs/sweep_demo.png)
 
+![Coil, wave band, chain, open cuff, puffed leaf, hollow cup: each from a few drawings](docs/shapes_demo.png)
+
 ## Install (Fedora)
 
 ```bash
@@ -237,6 +239,40 @@ One profile with no twist or taper is swept exactly along the fitted path curve 
 the path stay mitred, like a bezel); otherwise the profiles are placed at many stations and lofted.
 The swept body goes into its step like any other: other drawings in the step still trim it.
 
+**Paths that leave their plane.** A path drawing can climb out of its plane three ways:
+
+- **Turns** (closed paths): go round the loop that many times, e.g. 6 for a coil spring;
+- **Rise**: how far the path climbs over its whole length, along the plane's normal (a coil's
+  height, a spiral ramp);
+- **Height graph**: pick another path drawing whose line is read left to right as the height
+  along the path (its vertical dimension sets the size). A wavy line makes a band that waves up
+  and down, a single bump makes a saddle. Untick *Use in 3D model* on the graph drawing; it is
+  only a guide. On a closed path, the graph's ends should be at the same height.
+
+The profile keeps its orientation smoothly along a 3D path (a rotation-minimizing frame), so it
+doesn't roll over on a coil.
+
+### Puffed outlines: one drawing, an organic body
+
+Any front, side or top drawing can **Puff**: its outline is blown up like a cushion, thickest
+where it is furthest from the edge. Leaves, hearts, petals, pebbles, cabochon backs and soft
+organic pendants need only one drawing.
+
+- **Puff** is the total thickness in mm;
+- **Puff shape**: *full* (a cushion that rises fast at the edge), *soft* (thin, soft edge, like a
+  leaf), *rim* (flat top, rim rounded over);
+- **Rounded edge**: for full and soft, the dome rises over that width and stays flat beyond it
+  (0 = dome all the way to the middle); for rim, the radius of the rounding;
+- **Puff sides**: *both* (a pebble) or *front* (flat back, for a pendant or a stone setting).
+
+The result is a smooth B-spline surface, so STEP keeps it. Other drawings in the step still trim
+it, so a puffed front view plus a side view gives a shaped, organic body.
+
+### Partial revolves
+
+A section with a revolve axis has **Revolve** (degrees). Less than 360 leaves an opening centred
+opposite the drawn profile: an open cuff, a split ring, a horseshoe, an arc of a bangle.
+
 ### Repeat and turn a step
 
 In a step's settings:
@@ -248,7 +284,24 @@ In a step's settings:
   prongs over 120°). Prongs, halos, petals, gallery openings (as a cut step).
 - **Repeat along path**: each copy's origin is placed along a path drawing (any step's), evenly;
   *Turn each copy with the path* keeps every copy at the same angle to the path as the first.
-  Beads, links, scallops, a row of stone seats (as a cut step).
+  Beads, links, scallops, a row of stone seats (as a cut step). **Alternate turn** turns every
+  other copy about the path by that many degrees: 90 makes chain links interlock.
+- **Row along X / Y / Z**: copies in a straight line, *Row spacing* apart, centred on where it was
+  drawn (a row of channel-set stones, piercings, grooves).
+- **Mirror X / Y / Z**: the body plus its mirror image across the plane through the origin (draw
+  one shoulder of a ring, get both; one half of a symmetric pendant).
+
+### Finishing a step: rounded edges, rounded joins, hollows
+
+- **Round its edges** fillets every edge of the step's body (tries smaller radii if the one asked
+  for doesn't fit, and says so).
+- **Round the join** rounds the seam where the step meets the model so far: a head grows out of a
+  shank instead of sitting on it.
+- **Hollow (wall)** hollows the step's body to that wall thickness, with an **Open side** (top,
+  bottom, front, back, left, right) or *closed*. Use it for lighter castings, cups and bezels, and
+  hollow beads. A closed hollow can't drain resin or investment, so add a small cut step as a
+  drain hole. Where OpenCASCADE can't offset a shape, SketchCAD hollows it another way (the wall
+  then comes out up to 12% thicker than asked).
 
 ### Stamping one drawing onto another
 
@@ -359,6 +412,7 @@ If you drew a view mirrored (e.g. a left side view), tick **Mirror left/right**.
 python -m sketchcad build myring.sketchcad.json -o ring.3mf -o ring.step --check
 python examples/make_ring_example.py examples/ring   # generate the demo drawings above
 python examples/make_sweeps.py examples/sweeps        # the sweep and repeat examples
+python examples/make_shapes.py examples/shapes        # coil, wave band, chain, cuff, leaf, cup
 ```
 
 ## Limits of this first version
@@ -373,8 +427,10 @@ python examples/make_sweeps.py examples/sweeps        # the sweep and repeat exa
   another view's surface can still leave a tiny flat (a fraction of a millimetre).
 - Edge rounding works on simple parts; on lofted or spline-heavy shapes the kernel often can't
   round every edge, and the model is shown unrounded with a warning.
-- A path is flat: it lies in the front, side or top plane. A path that climbs in 3D (a coil)
-  isn't possible yet.
+- A path is drawn in one plane and leaves it only by turns, rise and a height graph; a path that
+  wanders freely in 3D needs two drawings of it, which isn't supported yet.
+- Hollowing, rounding and puffing are OpenCASCADE operations: on very complex shapes they can
+  fall short, and the model is shown without them (or with a smaller radius) with a warning.
 
 ## Development
 

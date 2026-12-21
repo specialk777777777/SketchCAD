@@ -1864,6 +1864,49 @@ class MainWindow(QMainWindow):
         f.addRow("Spread over", self.s_span)
         f.addRow("Along path", self.s_path)
         f.addRow(self.s_align)
+        self.s_alt = QDoubleSpinBox()
+        self.s_alt.setRange(-360, 360)
+        self.s_alt.setDecimals(1)
+        self.s_alt.setSuffix("°")
+        self.s_alt.setToolTip("Along a path: turn every other copy this much about the path (90° = chain links)")
+        self.s_spacing = QDoubleSpinBox()
+        self.s_spacing.setRange(0.01, 1000)
+        self.s_spacing.setDecimals(2)
+        self.s_spacing.setSuffix(" mm")
+        self.s_spacing.setToolTip("Rows: distance between copies (the row is centred on where it was drawn)")
+        self.s_round = QDoubleSpinBox()
+        self.s_round.setRange(0, 50)
+        self.s_round.setDecimals(2)
+        self.s_round.setSuffix(" mm")
+        self.s_round.setSpecialValueText("off")
+        self.s_round.setToolTip("Round every edge of this step's own body")
+        self.s_join = QDoubleSpinBox()
+        self.s_join.setRange(0, 50)
+        self.s_join.setDecimals(2)
+        self.s_join.setSuffix(" mm")
+        self.s_join.setSpecialValueText("off")
+        self.s_join.setToolTip("Round the seam where this step meets the model above it: a head blended into\n"
+                               "its shank, a soft-edged cut")
+        self.s_hollow = QDoubleSpinBox()
+        self.s_hollow.setRange(0, 50)
+        self.s_hollow.setDecimals(2)
+        self.s_hollow.setSuffix(" mm wall")
+        self.s_hollow.setSpecialValueText("solid")
+        self.s_hollow.setToolTip("Hollow this step's body to a wall this thick: cups, bezel seats, hollow beads,\n"
+                                 "lighter big pieces")
+        self.s_open = QComboBox()
+        from .finishing import HOLLOW_OPEN
+        self.s_open.addItems(HOLLOW_OPEN)
+        self.s_open.setToolTip("Which side of the hollow is open (closed: sealed inside; add a drain hole for casting)")
+        for wd in (self.s_alt, self.s_spacing, self.s_round, self.s_join, self.s_hollow):
+            wd.valueChanged.connect(self.on_step_props)
+        self.s_open.currentIndexChanged.connect(self.on_step_props)
+        f.addRow("Alternate turn", self.s_alt)
+        f.addRow("Row spacing", self.s_spacing)
+        f.addRow("Round its edges", self.s_round)
+        f.addRow("Round the join", self.s_join)
+        f.addRow("Hollow", self.s_hollow)
+        f.addRow("Open side", self.s_open)
         hint = QLabel("Each step's drawings make one body, which is added to, cut from or intersected with "
                       "the steps above it. Mark the model's centre with the Origin tool on each drawing so "
                       "steps line up; use Move only for a final nudge. Changing a step rebuilds only that "
@@ -1940,8 +1983,54 @@ class MainWindow(QMainWindow):
         self.f_taper.setSuffix(" %")
         self.f_taper.setToolTip("Size of the profile at the end of the path (a closed path: at the far side,\n"
                                 "halfway round), as % of its drawn size. 100 = no taper.")
-        for sp in (self.f_twist, self.f_taper):
+        self.f_turns = QDoubleSpinBox()
+        self.f_turns.setRange(0.05, 200)
+        self.f_turns.setDecimals(2)
+        self.f_turns.setToolTip("A closed path: go round this many times (with a Rise: a coil, a spring, a\n"
+                                "spiral ring). 1 = once round.")
+        self.f_rise = QDoubleSpinBox()
+        self.f_rise.setRange(-1000, 1000)
+        self.f_rise.setDecimals(2)
+        self.f_rise.setSuffix(" mm")
+        self.f_rise.setToolTip("Lift the path this far out of its drawing's plane from start to end, evenly\n"
+                               "(a coil's height, a bypass that climbs)")
+        self.f_graph = QComboBox()
+        self.f_graph.setToolTip("Another path drawing read as a graph of height along this path: its left end\n"
+                                "is this path's start, its right end the end, up is higher (mm, from its\n"
+                                "dimensions). A wave around a band, a shank that dips, a twisting vine.")
+        self.f_graph.currentIndexChanged.connect(self.on_props)
+        self.f_puff = QDoubleSpinBox()
+        self.f_puff.setRange(0, 200)
+        self.f_puff.setDecimals(2)
+        self.f_puff.setSuffix(" mm")
+        self.f_puff.setSpecialValueText("off")
+        self.f_puff.setToolTip("Puff this outline into a rounded body this thick at its thickest: one drawing\n"
+                               "makes a leaf, a heart, a petal, a pebble. Other views in the step still trim it.")
+        self.f_puff_prof = QComboBox()
+        self.f_puff_prof.addItems(["full", "soft", "rim"])
+        self.f_puff_prof.setToolTip("full: a cushion, rising quickly at the edge\nsoft: a gentle dome, thin soft edge\n"
+                                    "rim: flat on top, the rim rounded over")
+        self.f_puff_edge = QDoubleSpinBox()
+        self.f_puff_edge.setRange(0, 100)
+        self.f_puff_edge.setDecimals(2)
+        self.f_puff_edge.setSuffix(" mm")
+        self.f_puff_edge.setSpecialValueText("to the middle")
+        self.f_puff_edge.setToolTip("How wide the rounded edge is; flat beyond it. 0 = domed all the way to the middle\n"
+                                    "(rim: 0 = rounded over half the thickness)")
+        self.f_puff_side = QComboBox()
+        self.f_puff_side.addItems(["both", "front"])
+        self.f_puff_side.setToolTip("both: puffed front and back\nfront: flat back (a pendant, a cabochon)")
+        self.f_rev_angle = QDoubleSpinBox()
+        self.f_rev_angle.setRange(1, 360)
+        self.f_rev_angle.setDecimals(1)
+        self.f_rev_angle.setSuffix("°")
+        self.f_rev_angle.setToolTip("How far round the profile is spun, centred on where it's drawn: less than\n"
+                                    "360 leaves a gap opposite it (an open cuff, a C, a horseshoe)")
+        for sp in (self.f_twist, self.f_taper, self.f_turns, self.f_rise, self.f_puff, self.f_puff_edge,
+                   self.f_rev_angle):
             sp.valueChanged.connect(self.on_props)
+        for cb in (self.f_puff_prof, self.f_puff_side):
+            cb.currentIndexChanged.connect(self.on_props)
         self.f_fit = QComboBox()
         self.f_fit.addItems(FIT_MODES)
         self.f_fit.setToolTip("corners: keep sharp corners and straight runs, smooth curves elsewhere\n"
@@ -1988,6 +2077,16 @@ class MainWindow(QMainWindow):
         self.f_twist_label, self.f_taper_label = QLabel("Twist"), QLabel("Taper to")
         f.addRow(self.f_twist_label, self.f_twist)
         f.addRow(self.f_taper_label, self.f_taper)
+        self.kind_rows = {}
+        for key, label, wdg in (("turns", "Turns", self.f_turns), ("rise", "Rise", self.f_rise),
+                                ("graph", "Height graph", self.f_graph), ("puff", "Puff", self.f_puff),
+                                ("puff_prof", "Puff shape", self.f_puff_prof),
+                                ("puff_edge", "Rounded edge", self.f_puff_edge),
+                                ("puff_side", "Puff sides", self.f_puff_side),
+                                ("rev_angle", "Revolve", self.f_rev_angle)):
+            lab = QLabel(label)
+            f.addRow(lab, wdg)
+            self.kind_rows[key] = (lab, wdg)
         f.addRow(self.f_help)
         f.addRow(self.f_use)
         f.addRow(self.f_flip_h)
@@ -2630,7 +2729,8 @@ class MainWindow(QMainWindow):
             self.side_stack.setCurrentIndex(1)
             st = self.current_step
             step_w = (self.s_name, self.s_op, self.s_enabled, *self.s_off, *self.s_rot, self.s_repeat,
-                      self.s_copies, self.s_span, self.s_path, self.s_align)
+                      self.s_copies, self.s_span, self.s_path, self.s_align, self.s_alt, self.s_spacing,
+                      self.s_round, self.s_join, self.s_hollow, self.s_open)
             for wd in step_w:
                 wd.blockSignals(True)
             self.s_name.setText(st.name)
@@ -2650,6 +2750,12 @@ class MainWindow(QMainWindow):
                     self.s_path.addItem(pv.name or os.path.basename(pv.image_path), pv.id)
             self.s_path.setCurrentIndex(max(0, self.s_path.findData(st.repeat_path)))
             self.s_align.setChecked(st.path_align)
+            self.s_alt.setValue(st.alternate)
+            self.s_spacing.setValue(st.spacing)
+            self.s_round.setValue(st.round_edges)
+            self.s_join.setValue(st.round_join)
+            self.s_hollow.setValue(st.hollow)
+            self.s_open.setCurrentText(st.hollow_open)
             self._sync_step_ui()
             for wd in step_w:
                 wd.blockSignals(False)
@@ -2724,6 +2830,12 @@ class MainWindow(QMainWindow):
         st.span = self.s_span.value()
         st.repeat_path = self.s_path.currentData() or ""
         st.path_align = self.s_align.isChecked()
+        st.alternate = self.s_alt.value()
+        st.spacing = self.s_spacing.value()
+        st.round_edges = self.s_round.value()
+        st.round_join = self.s_join.value()
+        st.hollow = self.s_hollow.value()
+        st.hollow_open = self.s_open.currentText()
         self._sync_step_ui()
         self._mark_dirty()
         it = self.tree.currentItem()
@@ -2733,10 +2845,13 @@ class MainWindow(QMainWindow):
 
     def _sync_step_ui(self):
         r = self.s_repeat.currentText()
-        self.s_copies.setEnabled(r != "none")
+        self.s_copies.setEnabled(r != "none" and not r.startswith("mirror"))
         self.s_span.setEnabled(r.startswith("around"))
         self.s_path.setEnabled(r == "along path")
         self.s_align.setEnabled(r == "along path")
+        self.s_alt.setEnabled(r == "along path")
+        self.s_spacing.setEnabled(r.startswith("row"))
+        self.s_open.setEnabled(self.s_hollow.value() > 0)
 
     def clear_cache(self):
         from .geometry import clear_cache
@@ -2836,7 +2951,8 @@ class MainWindow(QMainWindow):
         widgets = (self.f_name, self.f_kind, self.f_plane, self.f_use, self.f_flip_h, self.f_flip_v,
                    self.f_holes, self.f_thresh, self.f_gaps, self.f_mode, self.f_station, self.f_follow,
                    self.f_fit, self.f_smoothing, self.f_corner, self.f_step, self.f_snap, self.f_sym,
-                   self.f_twist, self.f_taper)
+                   self.f_twist, self.f_taper, self.f_turns, self.f_rise, self.f_graph, self.f_puff,
+                   self.f_puff_prof, self.f_puff_edge, self.f_puff_side, self.f_rev_angle)
         for wd in widgets:
             wd.blockSignals(True)
         self.f_step.clear()
@@ -2859,6 +2975,19 @@ class MainWindow(QMainWindow):
         self.f_follow.setChecked(v.follow_path)
         self.f_twist.setValue(v.twist)
         self.f_taper.setValue(v.taper)
+        self.f_turns.setValue(v.turns)
+        self.f_rise.setValue(v.rise)
+        self.f_graph.clear()
+        self.f_graph.addItem("—", "")
+        for gv in self.project.views:
+            if gv.kind == "path" and gv is not v:
+                self.f_graph.addItem(gv.name or os.path.basename(gv.image_path), gv.id)
+        self.f_graph.setCurrentIndex(max(0, self.f_graph.findData(v.height_graph)))
+        self.f_puff.setValue(v.puff)
+        self.f_puff_prof.setCurrentText(v.puff_profile)
+        self.f_puff_edge.setValue(v.puff_edge)
+        self.f_puff_side.setCurrentText(v.puff_side)
+        self.f_rev_angle.setValue(v.revolve_angle)
         self.f_fit.setCurrentText(v.fit if v.smooth else "lines")
         self.f_smoothing.setValue(v.smoothing)
         self.f_corner.setValue(int(v.corner_angle))
@@ -2891,6 +3020,13 @@ class MainWindow(QMainWindow):
         self.f_station_label.setText("Path station" if sweep else "Loft station")
         for wdg in (self.f_twist, self.f_taper, self.f_twist_label, self.f_taper_label):
             wdg.setVisible(path)
+        flat_view = v.kind in ("front", "side", "top") or (sec and v.effective_section_mode() == "extrude")
+        show = {"turns": path, "rise": path, "graph": path, "puff": flat_view,
+                "puff_prof": flat_view and v.puff > 0, "puff_edge": flat_view and v.puff > 0,
+                "puff_side": flat_view and v.puff > 0, "rev_angle": sec and v.effective_section_mode() == "revolve"}
+        for key, (lab, wdg) in self.kind_rows.items():
+            lab.setVisible(show[key])
+            wdg.setVisible(show[key])
         self.f_follow.setEnabled(loft and bool(v.axis))
         self.f_help.setText(KIND_HELP.get(v.kind, ""))
 
@@ -2916,6 +3052,14 @@ class MainWindow(QMainWindow):
         v.follow_path = self.f_follow.isChecked()
         v.twist = self.f_twist.value()
         v.taper = self.f_taper.value()
+        v.turns = self.f_turns.value()
+        v.rise = self.f_rise.value()
+        v.height_graph = self.f_graph.currentData() or ""
+        v.puff = self.f_puff.value()
+        v.puff_profile = self.f_puff_prof.currentText()
+        v.puff_edge = self.f_puff_edge.value()
+        v.puff_side = self.f_puff_side.currentText()
+        v.revolve_angle = self.f_rev_angle.value()
         v.threshold = self.f_thresh.value()
         v.close_gaps = self.f_gaps.value()
         new_step = self.project.steps[self.f_step.currentIndex()] if self.f_step.currentIndex() >= 0 else None

@@ -448,7 +448,7 @@ def resolve_markers(project: Project, preps_by_id: dict[str, PreparedView], warn
                 continue
             from .sweep import PathCurve
             mid = par.to_mm(np.array([[(x1 + x2) / 2, (y1 + y2) / 2]]))[0]
-            pv.station = PathCurve(par, warnings).station_of(mid)
+            pv.station = PathCurve(par, warnings, project).station_of(mid)
             pv.station_from_marker = True
             continue
         if pv.revolve_axis:
@@ -631,7 +631,10 @@ def _view_solid(pv: PreparedView, depth: float) -> cq.Shape | None:
             kind, off = pv.revolve_axis
             axis_dir = r if kind == "h" else u
             start = (u if kind == "h" else r) * off       # the axis' distance from the origin
-            s = cq.Solid.revolve(ow, iws, 360.0, cq.Vector(*start), cq.Vector(*(start + axis_dir)))
+            ang = float(min(max(pv.view.revolve_angle, 1.0), 360.0))
+            s = cq.Solid.revolve(ow, iws, ang, cq.Vector(*start), cq.Vector(*(start + axis_dir)))
+            if ang < 360.0:   # centred on the drawn profile: an open cuff's gap sits opposite it
+                s = s.rotate(cq.Vector(*start), cq.Vector(*(start + axis_dir)), -ang / 2)
         else:
             off = cq.Vector(*(-n * depth))
             s = cq.Solid.extrudeLinear(ow.translate(off), [w.translate(off) for w in iws],
@@ -882,7 +885,8 @@ def _step_body(preps: list[PreparedView], project: Project, warnings: list[str])
     trimmers = []    # (body, pv): straight-through extrusions, which trim it
     axis_groups: dict[str, list[PreparedView]] = {}
     plane_groups: dict[str, list[PreparedView]] = {}
-    paths = [pv for pv in preps if pv.mode == "path"]
+    graphs = {v.height_graph for v in project.views if v.kind == "path" and v.height_graph}
+    paths = [pv for pv in preps if pv.mode == "path" and pv.view.id not in graphs]
     sweeps: dict[str, list[PreparedView]] = {}
     for pv in preps:
         if pv.mode == "path":
@@ -901,6 +905,12 @@ def _step_body(preps: list[PreparedView], project: Project, warnings: list[str])
                 plane_groups.setdefault(pv.frame[2], []).append(pv)
         elif pv.mode == "revolve":
             shaped.append((_view_solid(pv, depth), None))
+        elif pv.mode == "extrude" and pv.view.puff > 0:
+            from .puff import puff_solid
+            try:
+                shaped.append((puff_solid(pv, warnings), None))
+            except Exception as ex:
+                raise BuildError(f"{pv.label}: couldn't puff the outline ({ex}).") from ex
         else:
             trimmers.append((_view_solid(pv, depth), pv))
     for grp in axis_groups.values():
@@ -989,7 +999,7 @@ def _code_version() -> str:
     if _CODE_VERSION is None:
         here = os.path.dirname(os.path.abspath(__file__))
         h = hashlib.sha1()
-        for fn in ("geometry.py", "curves.py", "silhouette.py", "scaling.py", "model.py", "sweep.py"):
+        for fn in ("geometry.py", "curves.py", "silhouette.py", "scaling.py", "model.py", "sweep.py", "puff.py"):  # noqa: E501
             with open(os.path.join(here, fn), "rb") as f:
                 h.update(f.read())
         _CODE_VERSION = h.hexdigest()[:12]
@@ -1094,6 +1104,14 @@ def step_transforms(project: Project, st: Step, warnings: list[str] | None = Non
         else:
             angs = list(np.linspace(-st.span / 2, st.span / 2, n))
         return [rot(ax, a) @ base for a in angs]
+    if st.repeat.startswith("row along") and n > 1:
+        ax = AXIS_VEC[st.repeat[-1]]
+        return [move(ax * (k - (n - 1) / 2) * st.spacing) @ base for k in range(n)]
+    if st.repeat.startswith("mirror"):
+        Mm = np.eye(4)
+        i = "XYZ".index(st.repeat[-1])
+        Mm[i, i] = -1.0
+        return [base, Mm @ base]
     if st.repeat == "along path" and n >= 1:
         pv = project.view_by_id(st.repeat_path)
         if pv is None or pv.kind != "path":
@@ -1103,20 +1121,24 @@ def step_transforms(project: Project, st: Step, warnings: list[str] | None = Non
         from .sweep import PathCurve
         try:
             pp = prepare(project, [pv])[0]
-            pc = PathCurve(pp, [])
+            pc = PathCurve(pp, [], project)
         except Exception as ex:
             if warnings is not None:
                 warnings.append(f"{st.name}: couldn't read the path for the repeat ({ex}).")
             return [base]
         fr = [k / n for k in range(n)] if pc.closed else (list(np.linspace(0, 1, n)) if n > 1 else [0.0])
-        _, T0, _ = pc.frame_at(fr[0])
+        _, T0, U0, N0 = pc.frame_at(fr[0])
+        F0 = np.stack([T0, U0, N0], 1)                    # the frame at the first copy
         out = []
-        for f in fr:
-            P, T, _ = pc.frame_at(f)
+        for k, f in enumerate(fr):
+            P, T, U, N = pc.frame_at(f)
             M = move(P)
             if st.path_align:
-                ang = math.degrees(math.atan2(np.cross(T0, T) @ pc.nrm, T0 @ T))
-                M = M @ rot(pc.nrm, ang)
+                R = np.eye(4)
+                R[:3, :3] = np.stack([T, U, N], 1) @ F0.T   # turn the first frame onto this one
+                M = M @ R
+            if k % 2 == 1 and abs(st.alternate) > 1e-9:  # every other copy turned about the path
+                M = M @ rot(T if st.path_align else T0, st.alternate)
             out.append(M @ base)
         return out
     return [base]
@@ -1184,7 +1206,16 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
         # A fresh copy: a body straight out of earlier booleans can carry adjusted tolerances that
         # make the next boolean silently lose material.
         body = body.copy()
+        if st.hollow > 0 or st.round_edges > 0:
+            from .finishing import hollow, round_edges
+            if progress:
+                progress(f"Step {i + 1}/{len(steps)}: {st.name} (finishing)")
+            if st.round_edges > 0:
+                body = round_edges(body, st.round_edges, all_warnings, st.name)
+            if st.hollow > 0:
+                body = hollow(body, st.hollow, st.hollow_open, all_warnings, st.name)
         body = place_step_body(project, st, body, all_warnings)
+        before = model
         if model is None:
             if st.op != "add":
                 all_warnings.append(f"{st.name}: the first step can only add material; treated as 'add'.")
@@ -1195,6 +1226,11 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
             model = model.cut(body).clean()
         else:
             model = _robust_intersect(model, body, 50.0, all_warnings)
+        if st.round_join > 0 and before is not None and man is None:
+            from .finishing import round_seam
+            if progress:
+                progress(f"Step {i + 1}/{len(steps)}: {st.name} (rounding the join)")
+            model = round_seam(model, before, body, st.round_join, all_warnings, st.name)
         if not model.Solids():
             raise BuildError(f"After step '{st.name}' nothing is left. Check its kind (add/cut) and position.")
         if man is not None:

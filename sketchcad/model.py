@@ -41,8 +41,11 @@ SYMMETRY_MODES = ("none", "left-right", "top-bottom", "both")
 BLEND_MODES = ("catmull-rom", "smoothstep", "linear")
 # How a step combines with the model built so far.
 STEP_OPS = ("add", "cut", "intersect")
-# Copies of a step's body: none, evenly around a model axis through the origin, or along a path drawing.
-REPEAT_MODES = ("none", "around X", "around Y", "around Z", "along path")
+# Copies of a step's body: none, evenly around a model axis through the origin, along a path drawing,
+# in a straight row (centred on where it was drawn), or the body plus its mirror image across the
+# plane through the origin that is square to that axis (mirror X flips left and right).
+REPEAT_MODES = ("none", "around X", "around Y", "around Z", "along path", "row along X", "row along Y",
+                "row along Z", "mirror X", "mirror Y", "mirror Z")
 # Dimension kinds:
 #   h  horizontal distance between the two points       v  vertical distance
 #   a  straight (aligned) distance                      d  diameter: points on opposite sides
@@ -170,6 +173,21 @@ class View:
     # and ends at `taper` % of its size (a closed path: at the far side, halfway round).
     twist: float = 0.0
     taper: float = 100.0
+    # ... and can climb out of its plane: a closed path goes round `turns` times (a coil), the path
+    # rises `rise` mm along the plane's normal from start to end, and `height_graph` (the id of
+    # another path drawing, read left to right as height along the path) lifts it by any profile.
+    turns: float = 1.0
+    rise: float = 0.0
+    height_graph: str = ""
+    # Front / side / top views: puff the outline into a rounded body `puff` mm thick at its
+    # thickest (see puff.py): profile "full", "soft" or "rim", over an edge `puff_edge` mm wide
+    # (0 = all the way to the middle), on "both" sides or the "front" only (flat back).
+    puff: float = 0.0
+    puff_profile: str = "full"
+    puff_edge: float = 0.0
+    puff_side: str = "both"
+    # Sections that revolve: how far round (degrees), centred on where the profile is drawn.
+    revolve_angle: float = 360.0
 
     def effective_section_mode(self) -> str:
         if self.kind == "path":
@@ -205,6 +223,15 @@ class Step:
     span: float = 360.0
     repeat_path: str = ""
     path_align: bool = True
+    alternate: float = 0.0     # along a path: every other copy turned this much about the path (chain links)
+    spacing: float = 5.0       # rows: mm between copies
+    # Finishing: round every edge of this step's body (mm), round the seam where it meets the
+    # model (mm), hollow it to a wall thickness (mm, 0 = solid), open on one side (see
+    # finishing.HOLLOW_OPEN).
+    round_edges: float = 0.0
+    round_join: float = 0.0
+    hollow: float = 0.0
+    hollow_open: str = "top"
 
 
 @dataclass

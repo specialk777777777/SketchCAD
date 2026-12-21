@@ -81,7 +81,7 @@ def check(project: Project) -> list[Issue]:
     for v in views:
         r, u, n = v.frame()
         mode = v.effective_section_mode()
-        if (mode in ("revolve", "loft") and v.axis) or mode == "sweep":
+        if (mode in ("revolve", "loft") and v.axis) or mode == "sweep" or v.puff > 0:
             has_3d = True
         if mode == "extrude":
             extrude_normals.add(n)
@@ -101,9 +101,13 @@ def check(project: Project) -> list[Issue]:
         sv = geometry_views(project, st) if st.enabled else []
         if not sv:
             continue
-        missing = [v.name or v.kind for v in sv if not v.origin]
+        # (a sweep profile's origin is only the point that rides on its path, and a path's is
+        # where it sits: neither has to match the other drawings)
+        missing = [v.name or v.kind for v in sv if not v.origin
+                   and v.effective_section_mode() not in ("sweep",)]
+        placed = [v for v in sv if v.effective_section_mode() != "sweep"]
         where = f" in step '{st.name}'" if len(project.steps) > 1 else ""
-        if missing and len(missing) < len(sv):
+        if missing and len(missing) < len(placed):
             issues.append(Issue("warning", None, f"Some drawings{where} have an origin and some don't "
                                 f"({', '.join(missing)}). Those are centred on their outline instead, so "
                                 "they can land in the wrong place. Mark the origin on each (Model ▸ Set "
@@ -119,7 +123,7 @@ def check(project: Project) -> list[Issue]:
             issues.append(Issue("warning", None, f"There's a path drawing{where} but no profile to sweep along "
                                 "it. Add a section drawing and set 'Section makes' to sweep."))
         s3d = any(v.effective_section_mode() in ("revolve", "loft") and v.axis for v in sv) or \
-            ("sweep" in modes and "path" in modes)
+            ("sweep" in modes and "path" in modes) or any(v.puff > 0 for v in sv)
         sn = {v.frame()[2] for v in sv if v.effective_section_mode() == "extrude"}
         if not s3d and len(sn) < 2:
             where = f"step '{st.name}'" if len(project.steps) > 1 else "the model"

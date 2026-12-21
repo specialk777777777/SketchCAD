@@ -154,10 +154,15 @@ def path_pixels(view, gray: np.ndarray) -> tuple[np.ndarray, bool]:
 
 # ----------------------------------------------------------------------------- path geometry
 class PathCurve:
-    """A path in model space: the plane's axes, the fitted curve (as an OCC wire) and a dense
-    polyline with arc length, oriented as the module docstring says."""
+    """A path in model space, oriented as the module docstring says.
 
-    def __init__(self, pv, warnings: list[str]):
+    The drawn line lies in its plane (poly2, in the drawing's centred mm). It can climb out of
+    that plane: `turns` repeats a closed path (a coil), `rise` lifts it steadily along the plane's
+    normal from start to end, and a height graph (another path drawing: left end = path start,
+    right end = path end, up = higher) lifts it by any profile (a wave around a band). Then the
+    path is 3D and its frames are rotation-minimising, so a profile doesn't spin as it climbs."""
+
+    def __init__(self, pv, warnings: list[str], project=None):
         from .geometry import AXIS_VEC, segments_wire
         self.pv = pv
         right, up, nrm = (AXIS_VEC[a] for a in pv.frame)
@@ -192,31 +197,139 @@ class PathCurve:
             self.poly2 = eval_bspline(bs, 1200)
             self.sharp = False
         seg = np.linalg.norm(np.diff(self.poly2, axis=0), axis=1)
-        self.s = np.concatenate([[0], np.cumsum(seg)])
-        self.length = float(self.s[-1])
-        if self.length <= 0:
+        s2 = np.concatenate([[0], np.cumsum(seg)])
+        if s2[-1] <= 0:
             raise SweepError(f"{pv.label}: the path has no length.")
+        self.s2 = s2
+
+        # ---- out of the plane
+        turns = float(getattr(v, "turns", 1.0) or 1.0) if self.closed else 1.0
+        rise = float(getattr(v, "rise", 0.0) or 0.0)
+        graph = self._graph(project, warnings) if getattr(v, "height_graph", "") else None
+        self.planar = abs(turns - 1.0) < 1e-9 and abs(rise) < 1e-12 and graph is None
+        if self.planar:
+            base = self.poly2
+        else:
+            n1 = len(self.poly2) - 1 if self.closed else len(self.poly2)
+            if self.closed:
+                m = max(2, int(math.ceil(turns * n1)))
+                f2 = np.linspace(0, turns, m + 1)               # in loops of the drawn path
+                q = (f2 % 1.0) * s2[-1]
+                q[-1] = (turns % 1.0 or 1.0) * s2[-1]
+                base = np.stack([np.interp(q, s2, self.poly2[:, k]) for k in range(2)], 1)
+                frac = f2 / turns
+            else:
+                base = self.poly2
+                frac = s2 / s2[-1]
+            h = rise * frac
+            if graph is not None:
+                g = np.interp(frac, *graph)
+                gap = g[-1] - g[0]
+                if bool(pv.path_closed) and abs(turns - 1.0) < 1e-9 and abs(rise) < 1e-9 and \
+                        abs(gap) <= max(0.1, 0.05 * float(np.ptp(g))):
+                    g = g - gap * frac        # a hand-drawn graph's ends never quite meet: close it
+                h = h + g
+            # still a closed loop if it comes back to where it started
+            self.closed = self.closed and abs(turns - 1.0) < 1e-9 and abs(rise) < 1e-9 and \
+                abs(h[-1] - h[0]) < 1e-6
+            if graph is not None and bool(pv.path_closed) and abs(turns - 1.0) < 1e-9 and not self.closed \
+                    and abs(rise) < 1e-9:
+                warnings.append(f"{pv.label}: its height graph ends at a different height than it starts, "
+                                "so the closed path doesn't meet itself; it is swept as an open path.")
+            self._h = h
+        P3 = base[:, 0:1] * right + base[:, 1:2] * up
+        if not self.planar:
+            P3 = P3 + self._h[:, None] * nrm
+        self.P3 = P3
+        seg3 = np.linalg.norm(np.diff(P3, axis=0), axis=1)
+        self.s = np.concatenate([[0], np.cumsum(seg3)])
+        self.length = float(self.s[-1])
+        self._frames()
+
+    def _graph(self, project, warnings):
+        """(fractions, heights mm) of the height graph drawing, or None."""
+        gid = self.pv.view.height_graph
+        gv = project.view_by_id(gid) if project is not None else None
+        if gv is None or gv.kind != "path":
+            warnings.append(f"{self.pv.label}: its height graph must be a path drawing (Kind: path).")
+            return None
+        from .geometry import prepare
+        try:
+            gp = prepare(project, [gv])[0]
+        except Exception as ex:
+            warnings.append(f"{self.pv.label}: couldn't read its height graph ({ex}).")
+            return None
+        g = gp.outlines_mm[0][0]
+        if gp.path_closed:
+            warnings.append(f"{self.pv.label}: a height graph is an open line, left to right.")
+            return None
+        g = g[np.argsort(g[:, 0])]
+        u = (g[:, 0] - g[0, 0]) / max(g[-1, 0] - g[0, 0], 1e-9)
+        # height 0 at the graph drawing's origin if one is marked, else at its left end
+        z = g[:, 1] if gv.origin else g[:, 1] - g[0, 1]
+        k = max(3, len(u) // 200)
+        z = np.convolve(np.pad(z, k, mode="edge"), np.ones(2 * k + 1) / (2 * k + 1), "valid")
+        return u, z
+
+    def _frames(self):
+        """Tangent, profile-horizontal (N) and profile-up (Nl) at every polyline point."""
+        P = self.P3
+        n = len(P)
+        T = np.zeros_like(P)
+        if self.closed:
+            T[:-1] = np.roll(P[:-1], -1, 0) - np.roll(P[:-1], 1, 0)
+            T[-1] = T[0]
+        else:
+            T[1:-1] = P[2:] - P[:-2]
+            T[0], T[-1] = P[1] - P[0], P[-1] - P[-2]
+        T /= np.maximum(np.linalg.norm(T, axis=1, keepdims=True), 1e-12)
+        N = np.zeros_like(P)
+        if self.planar:
+            N[:] = self.nrm
+        else:
+            # rotation-minimising frame by double reflection (Wang et al. 2008)
+            r = self.nrm - (self.nrm @ T[0]) * T[0]
+            N[0] = r / max(np.linalg.norm(r), 1e-12)
+            for i in range(n - 1):
+                v1 = P[i + 1] - P[i]
+                c1 = v1 @ v1
+                if c1 < 1e-20:
+                    N[i + 1] = N[i]
+                    continue
+                rL = N[i] - (2 / c1) * (v1 @ N[i]) * v1
+                tL = T[i] - (2 / c1) * (v1 @ T[i]) * v1
+                v2 = T[i + 1] - tL
+                c2 = v2 @ v2
+                N[i + 1] = rL - (2 / c2) * (v2 @ rL) * v2 if c2 > 1e-20 else rL
+            if self.closed:
+                # a closed 3D loop's frame comes back turned a little: spread that over the loop
+                a = math.atan2(np.cross(N[-1], N[0]) @ T[0], N[-1] @ N[0])
+                for i in range(n):
+                    t = -a * self.s[i] / self.length
+                    B = np.cross(T[i], N[i])
+                    N[i] = math.cos(t) * N[i] + math.sin(t) * B
+        self.T, self.N = T, N
+        self.Nl = np.cross(T, N)
 
     def frame_at(self, frac: float):
-        """(point, tangent, left normal) in model space at a fraction 0..1 of the length."""
+        """(point, tangent, profile up, profile horizontal) at a fraction 0..1 of the length."""
         L = self.length
         t = (frac % 1.0 if self.closed else min(max(frac, 0.0), 1.0)) * L
-        P = np.array([np.interp(t, self.s, self.poly2[:, k]) for k in range(2)])
-        h = min(0.01 * L, 0.5)
-        a = (t - h) % L if self.closed else max(t - h, 0.0)
-        b = (t + h) % L if self.closed else min(t + h, L)
-        A = np.array([np.interp(a, self.s, self.poly2[:, k]) for k in range(2)])
-        B = np.array([np.interp(b, self.s, self.poly2[:, k]) for k in range(2)])
-        T = B - A
-        T /= max(np.linalg.norm(T), 1e-12)
-        Nl = np.array([-T[1], T[0]])
-        to3 = lambda q: q[0] * self.right + q[1] * self.up
-        return to3(P), to3(T), to3(Nl)
+        i = int(np.clip(np.searchsorted(self.s, t, side="right") - 1, 0, len(self.s) - 2))
+        w = (t - self.s[i]) / max(self.s[i + 1] - self.s[i], 1e-12)
+        lerp = lambda A: (1 - w) * A[i] + w * A[i + 1]
+        unit = lambda x: x / max(np.linalg.norm(x), 1e-12)
+        P, T, N = lerp(self.P3), unit(lerp(self.T)), unit(lerp(self.N))
+        N = unit(N - (N @ T) * T)
+        return P, T, np.cross(T, N), N
 
     def station_of(self, p2: np.ndarray) -> float:
-        """% along the path of the path point nearest p2 (centred drawing mm)."""
+        """% along the path of the path point nearest p2 (centred drawing mm), first loop."""
         d = np.linalg.norm(self.poly2 - p2, axis=1)
-        return float(100.0 * self.s[int(np.argmin(d))] / self.length)
+        f = self.s2[int(np.argmin(d))] / self.s2[-1]
+        if not self.planar and self.pv.path_closed:
+            f /= max(float(getattr(self.pv.view, "turns", 1.0) or 1.0), 1.0)
+        return float(100.0 * f)
 
 
 # ----------------------------------------------------------------------------- sweeping
@@ -231,7 +344,7 @@ def _place(q2: np.ndarray, P, N, Nl) -> np.ndarray:
 
 
 def sweep_body(path_pv, profiles: list, project, warnings: list[str]) -> cq.Shape:
-    path = PathCurve(path_pv, warnings)
+    path = PathCurve(path_pv, warnings, project)
     v = path_pv.view
     twist = float(v.twist)
     taper = float(v.taper) / 100.0
@@ -241,7 +354,7 @@ def sweep_body(path_pv, profiles: list, project, warnings: list[str]) -> cq.Shap
                         f"{twist:g}° was rounded to {new:g}°.")
         twist = new
     profiles = sorted(profiles, key=lambda p: p.station)
-    if len(profiles) == 1 and abs(twist) < 1e-9 and abs(taper - 1.0) < 1e-9:
+    if len(profiles) == 1 and abs(twist) < 1e-9 and abs(taper - 1.0) < 1e-9 and path.planar:
         try:
             return _pipe(path, profiles[0], warnings)
         except Exception as ex:                       # fall back to the lofted sweep
@@ -255,8 +368,7 @@ def _pipe(path: PathCurve, pf, warnings: list[str]) -> cq.Shape:
     from OCP.gp import gp_Dir
     from .geometry import _outline_wire
     outer, holes = _profile_loops(pf)
-    P, T, Nl = path.frame_at(0.0)
-    N = path.nrm
+    P, T, Nl, N = path.frame_at(0.0)
     px = 0.5 * (pf.umap.mean_scale() + pf.vmap.mean_scale())
     zero = np.zeros(3)
 
@@ -325,7 +437,7 @@ def _lofted(path: PathCurve, profiles: list, project, twist: float, taper: float
                         f"{hole_n} hole(s) are swept.")
     # a station every ~1/3 of the profile size along the path, within sensible bounds
     size = max(float(np.ptp(o, 0).max()) for o in outers)
-    n = int(np.clip(path.length / max(size / 3.0, 1e-3), max(16, st.loft_samples), 160))
+    n = int(np.clip(path.length / max(size / 3.0, 1e-3), max(16, st.loft_samples), 160 if path.planar else 480))
     period = 100.0 if path.closed else None
     fracs = np.linspace(0, 1, n, endpoint=not path.closed)
 
@@ -339,8 +451,8 @@ def _lofted(path: PathCurve, profiles: list, project, twist: float, taper: float
         a = math.radians(twist * f)
         R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
         q = (prof * k) @ R.T
-        P, T, Nl = path.frame_at(f)
-        return _place(q, P, path.nrm, Nl)
+        P, T, Nl, N = path.frame_at(f)
+        return _place(q, P, N, Nl)
 
     def loft(loops) -> cq.Shape:
         wires = [_wire_from_pts(section(loops, f), True) for f in fracs]
