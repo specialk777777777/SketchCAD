@@ -80,3 +80,35 @@ def test_mirror_and_row_transforms():
     tfs = step_transforms(p, Step(repeat="row along Y", copies=3, spacing=5.0))
     ys = sorted(round(float((M @ [0, 0, 0, 1])[1]), 6) for M in tfs)
     assert ys == [-5, 0, 5]
+
+
+def test_two_rail_band_follows_its_rails(shapes):
+    import cadquery as cq
+    res = shapes("flare")
+    s = res.shape
+    assert s.isValid() and len(s.Solids()) == 1
+    x, y, z = bbox(s)
+    assert x == pytest.approx(21.0, abs=0.2) and z == pytest.approx(21.0, abs=0.2)
+    top = s.intersect(cq.Solid.makeBox(4, 20, 6, cq.Vector(-2, -10, 7)))
+    bot = s.intersect(cq.Solid.makeBox(4, 20, 6, cq.Vector(-2, -10, -13)))
+    (_, ty, _), (_, by, _) = bbox(top), bbox(bot)
+    assert ty == pytest.approx(6.0, abs=0.25) and by == pytest.approx(2.5, abs=0.25)    # width rails
+    bb_t, bb_b = top.BoundingBox(), bot.BoundingBox()
+    assert bb_t.zmax - 8.5 == pytest.approx(2.8, abs=0.2)       # thick at the top
+    assert -8.5 - bb_b.zmin == pytest.approx(1.2, abs=0.2)      # thin at the bottom
+
+
+def test_open_rails_scale_the_profile_uniformly(shapes):
+    res = shapes("horn")
+    x, y, z = bbox(res.shape)
+    assert x == pytest.approx(40.0, abs=0.4)
+    assert y == pytest.approx(z, abs=0.3) and 3.6 < y < 4.4
+
+
+def test_midline_between_rails():
+    from sketchcad.sweep import midline
+    t = np.linspace(0, 2 * np.pi, 400, endpoint=False)
+    a = np.stack([100 * np.cos(t), 100 * np.sin(t)], 1)
+    b = np.stack([80 * np.cos(t), 80 * np.sin(t)], 1)
+    m = midline(a, b, True)
+    assert np.allclose(np.linalg.norm(m, axis=1), 90, atol=0.5)

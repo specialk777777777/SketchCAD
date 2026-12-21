@@ -310,13 +310,14 @@ def prepare(project: Project, views: list[View] | None = None) -> list[PreparedV
         if gray is None:
             raise BuildError(f"Could not read image {v.image_path}")
         if v.kind == "path":
-            from .sweep import SweepError, path_pixels
+            from .sweep import SweepError, path_lines
             try:
-                ppx, closed = path_pixels(v, gray)
+                ppx, closed, rails = path_lines(v, gray)
             except SweepError as ex:
                 raise BuildError(f"{v.name or v.kind}: {ex}") from ex
-            ol = Outline(_orient_px(v, ppx, gray.shape), [])
-            preps.append(PreparedView(v, [ol], gray.shape, station=float(v.station), path_closed=closed))
+            # outlines: the centre line, then the two rails if it was drawn as two lines
+            ols = [Outline(_orient_px(v, p, gray.shape), []) for p in [ppx] + (rails or [])]
+            preps.append(PreparedView(v, ols, gray.shape, station=float(v.station), path_closed=closed))
             continue
         mask, rev = view_mask(v, gray, project)
         ols = outlines(mask, min_area)
@@ -885,7 +886,8 @@ def _step_body(preps: list[PreparedView], project: Project, warnings: list[str])
     trimmers = []    # (body, pv): straight-through extrusions, which trim it
     axis_groups: dict[str, list[PreparedView]] = {}
     plane_groups: dict[str, list[PreparedView]] = {}
-    graphs = {v.height_graph for v in project.views if v.kind == "path" and v.height_graph}
+    graphs = {g for v in project.views if v.kind == "path"
+              for g in (v.height_graph, v.width_rails) if g}
     paths = [pv for pv in preps if pv.mode == "path" and pv.view.id not in graphs]
     sweeps: dict[str, list[PreparedView]] = {}
     for pv in preps:

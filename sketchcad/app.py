@@ -13,7 +13,7 @@ import traceback
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QIcon, QImage, QKeySequence,
                            QPainterPath, QPen, QPixmap, QShortcut, QTransform)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QInputDialog,
                                QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
-from .model import (BLEND_MODES, FIT_MODES, REPEAT_MODES, SECTION_MODES, SECTION_PLANES, STEP_OPS, SYMMETRY_MODES,
+from .model import (BLEND_MODES, FIT_MODES, RAIL_FITS, REPEAT_MODES, SECTION_MODES, SECTION_PLANES, STEP_OPS, SYMMETRY_MODES,
                     VIEW_KINDS,
                     Dimension, Project, Relief, Settings, Step, View)
 from .curves import fit_outline
@@ -55,7 +55,9 @@ KIND_HELP = {
     "path": "Path: one line drawn in the chosen plane (open, or closed like a ring's circumference), "
             "traced along the middle of the stroke. Sections set to 'sweep' are carried along it: "
             "their origin rides on the line, their top points away from it (outward on a closed path). "
-            "Several profiles blend along the path; place each with a Section line on the path.",
+            "Several profiles blend along the path; place each with a Section line on the path. "
+            "Draw it as two lines (rails) and the profile is fitted between them: its bottom on one, "
+            "its top on the other.",
     "detail": "Detail view: kept with the project for reference, not used for geometry yet.",
     "reference": "Reference image: not used for geometry.",
 }
@@ -1999,6 +2001,18 @@ class MainWindow(QMainWindow):
                                 "is this path's start, its right end the end, up is higher (mm, from its\n"
                                 "dimensions). A wave around a band, a shank that dips, a twisting vine.")
         self.f_graph.currentIndexChanged.connect(self.on_props)
+        self.f_width = QComboBox()
+        self.f_width.setToolTip("Two-rail sweep across the path: another path drawing with two lines (or one\n"
+                                "closed outline), read left to right along this path. The profile's width is\n"
+                                "fitted between them at every point: a shank that flares into its head.\n"
+                                "(Drawing THIS path as two lines fits the profile's height between them:\n"
+                                "the inside and outside of a band, so its thickness follows the drawing.)")
+        self.f_width.currentIndexChanged.connect(self.on_props)
+        self.f_rail_fit = QComboBox()
+        self.f_rail_fit.addItems(RAIL_FITS)
+        self.f_rail_fit.setToolTip("stretch: only the railed direction is fitted to the rails\n"
+                                   "uniform: the whole profile scales with the rails (a horn, a tapering wire)")
+        self.f_rail_fit.currentIndexChanged.connect(self.on_props)
         self.f_puff = QDoubleSpinBox()
         self.f_puff.setRange(0, 200)
         self.f_puff.setDecimals(2)
@@ -2079,7 +2093,8 @@ class MainWindow(QMainWindow):
         f.addRow(self.f_taper_label, self.f_taper)
         self.kind_rows = {}
         for key, label, wdg in (("turns", "Turns", self.f_turns), ("rise", "Rise", self.f_rise),
-                                ("graph", "Height graph", self.f_graph), ("puff", "Puff", self.f_puff),
+                                ("graph", "Height graph", self.f_graph), ("width", "Width rails", self.f_width),
+                                ("rail_fit", "Fit to rails", self.f_rail_fit), ("puff", "Puff", self.f_puff),
                                 ("puff_prof", "Puff shape", self.f_puff_prof),
                                 ("puff_edge", "Rounded edge", self.f_puff_edge),
                                 ("puff_side", "Puff sides", self.f_puff_side),
@@ -2952,7 +2967,7 @@ class MainWindow(QMainWindow):
                    self.f_holes, self.f_thresh, self.f_gaps, self.f_mode, self.f_station, self.f_follow,
                    self.f_fit, self.f_smoothing, self.f_corner, self.f_step, self.f_snap, self.f_sym,
                    self.f_twist, self.f_taper, self.f_turns, self.f_rise, self.f_graph, self.f_puff,
-                   self.f_puff_prof, self.f_puff_edge, self.f_puff_side, self.f_rev_angle)
+                   self.f_width, self.f_rail_fit, self.f_puff_prof, self.f_puff_edge, self.f_puff_side, self.f_rev_angle)
         for wd in widgets:
             wd.blockSignals(True)
         self.f_step.clear()
@@ -2983,6 +2998,11 @@ class MainWindow(QMainWindow):
             if gv.kind == "path" and gv is not v:
                 self.f_graph.addItem(gv.name or os.path.basename(gv.image_path), gv.id)
         self.f_graph.setCurrentIndex(max(0, self.f_graph.findData(v.height_graph)))
+        self.f_width.clear()
+        for i in range(self.f_graph.count()):
+            self.f_width.addItem(self.f_graph.itemText(i), self.f_graph.itemData(i))
+        self.f_width.setCurrentIndex(max(0, self.f_width.findData(v.width_rails)))
+        self.f_rail_fit.setCurrentText(v.rail_fit if v.rail_fit in RAIL_FITS else "stretch")
         self.f_puff.setValue(v.puff)
         self.f_puff_prof.setCurrentText(v.puff_profile)
         self.f_puff_edge.setValue(v.puff_edge)
@@ -3021,7 +3041,8 @@ class MainWindow(QMainWindow):
         for wdg in (self.f_twist, self.f_taper, self.f_twist_label, self.f_taper_label):
             wdg.setVisible(path)
         flat_view = v.kind in ("front", "side", "top") or (sec and v.effective_section_mode() == "extrude")
-        show = {"turns": path, "rise": path, "graph": path, "puff": flat_view,
+        show = {"turns": path, "rise": path, "graph": path, "width": path, "rail_fit": path,
+                "puff": flat_view,
                 "puff_prof": flat_view and v.puff > 0, "puff_edge": flat_view and v.puff > 0,
                 "puff_side": flat_view and v.puff > 0, "rev_angle": sec and v.effective_section_mode() == "revolve"}
         for key, (lab, wdg) in self.kind_rows.items():
@@ -3055,6 +3076,8 @@ class MainWindow(QMainWindow):
         v.turns = self.f_turns.value()
         v.rise = self.f_rise.value()
         v.height_graph = self.f_graph.currentData() or ""
+        v.width_rails = self.f_width.currentData() or ""
+        v.rail_fit = self.f_rail_fit.currentText()
         v.puff = self.f_puff.value()
         v.puff_profile = self.f_puff_prof.currentText()
         v.puff_edge = self.f_puff_edge.value()
@@ -3149,7 +3172,7 @@ class MainWindow(QMainWindow):
     def _show_path(self, v: View):
         """A path drawing: the traced centre line (green), its start (red dot) and direction."""
         from .curves import Segment
-        from .sweep import SweepError, path_pixels
+        from .sweep import SweepError, path_lines
         self.canvas.set_outline(None)
         self.canvas.snap_points = []
         self._update_origin_banner()
@@ -3157,7 +3180,7 @@ class MainWindow(QMainWindow):
             self.canvas.set_fit(None)
             return
         try:
-            pts, closed = path_pixels(v, cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE))
+            pts, closed, rails = path_lines(v, cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE))
         except SweepError as ex:
             self.canvas.set_fit(None)
             self.statusBar().showMessage(f"{v.name or 'Path'}: {ex}", 8000)
@@ -3174,9 +3197,14 @@ class MainWindow(QMainWindow):
             pts = pts[::-1]
         step = max(1, len(pts) // 600)
         seg = Segment("spline", np.vstack([pts[::step], pts[-1:]] if not closed else [pts[::step], pts[:1]]))
-        self.canvas.set_fit([[seg]])
+        fits = [[seg]]
+        for r in rails or []:
+            st = max(1, len(r) // 600)
+            fits.append([Segment("spline", np.vstack([r[::st], r[:1]] if closed else [r[::st], r[-1:]]))])
+        self.canvas.set_fit(fits)
         self.statusBar().showMessage(
-            f"{v.name or 'Path'}: {'closed' if closed else 'open'} path traced. The red dot is its start "
+            f"{v.name or 'Path'}: {'closed' if closed else 'open'} path traced"
+            f"{' between two rails (the profile is fitted between them)' if rails else ''}. The red dot is its start "
             "(station 0 %); stations run " + ("clockwise." if closed else "from there to the other end."), 6000)
 
     def _approx_mm_per_px(self, v: View) -> float:
@@ -3363,11 +3391,17 @@ class MainWindow(QMainWindow):
         QApplication.setOverrideCursor(Qt.WaitCursor)
         self._thread = QThread(self)
         self._worker = BuildWorker(self.project, upto if isinstance(upto, str) else None)
-        self._worker.progress.connect(lambda t: self.statusBar().showMessage(f"Building… {t}"))
+        # a bound method of the window, not a lambda: a lambda runs in the worker's thread, and
+        # touching the status bar from there crashes Qt (a timer started in the wrong thread)
+        self._worker.progress.connect(self._on_build_progress)
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.done.connect(self._on_built)
         self._thread.start()
+
+    @Slot(str)
+    def _on_build_progress(self, text: str):
+        self.statusBar().showMessage(f"Building… {text}")
 
     def _on_built(self, shape, issues, steps, relief_mesh=None):
         QApplication.restoreOverrideCursor()

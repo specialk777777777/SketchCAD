@@ -166,11 +166,23 @@ def check(project: Project) -> list[Issue]:
             issues.append(Issue("error", name, str(ex)))
             continue
         if v.kind == "path":
-            from .sweep import SweepError, path_pixels
+            from .sweep import SweepError, path_lines, path_pixels
             try:
                 path_pixels(v, gray)
             except SweepError as ex:
                 issues.append(Issue("error", name, f"{ex} Crop to the line, or raise 'Close gaps' if it has breaks."))
+            wv = project.view_by_id(v.width_rails) if v.width_rails else None
+            if v.width_rails and (wv is None or wv.kind != "path"):
+                issues.append(Issue("warning", name, "Its width rails must be a path drawing (Kind: path)."))
+            elif wv is not None:
+                try:
+                    _, wclosed, wrails = path_lines(wv, load_gray(wv.image_path))
+                    if wrails is None and not wclosed:
+                        issues.append(Issue("warning", name, f"Its width rails ({wv.name or 'path'}) show one "
+                                            "open line: draw two lines (the two edges), or one closed outline, "
+                                            "left to right along the path."))
+                except (SweepError, FileNotFoundError) as ex:
+                    issues.append(Issue("warning", name, f"Its width rails can't be read: {ex}"))
             continue
         mask, _ = view_mask(v, gray, project)
         if not mask.any():

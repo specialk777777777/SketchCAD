@@ -15,7 +15,8 @@ Exports print-ready **3MF** and **STL** (straight to your slicer) and **STEP** (
 
 ![Sweeps: profile drawings carried along path drawings, and beads repeated along a path](docs/sweep_demo.png)
 
-![Coil, wave band, chain, open cuff, puffed leaf, hollow cup: each from a few drawings](docs/shapes_demo.png)
+![Coil, wave band, chain, open cuff, puffed leaf, hollow cup, two-rail band, horn: each from a few drawings](docs/shapes_demo.png)
+![Two-rail sweep: a band drawn as its inside and outside circles, widened by width rails](docs/rails_demo.png)
 
 ## Install (Fedora)
 
@@ -252,6 +253,22 @@ The swept body goes into its step like any other: other drawings in the step sti
 The profile keeps its orientation smoothly along a 3D path (a rotation-minimizing frame), so it
 doesn't roll over on a coil.
 
+**Two-rail sweeps.** Rails let the drawing, not the profile, decide the size at every point:
+
+- draw the **path as two lines** (two closed loops, or two open lines): the path runs halfway
+  between them and the profile is fitted between the rails at every point, its bottom on one rail
+  and its top on the other. Draw a band's inside and outside circles with the outside set high,
+  and the band thickens toward the top; draw two diverging lines and a wire swells along them;
+- **Width rails** (on the path drawing) picks another path drawing with two lines, or one closed
+  outline, read left to right along the path like a height graph. The profile's width is fitted
+  between its edges: a shank that flares from 2.5 mm at the bottom to 6 mm under the head. Untick
+  *Use in 3D model* on it. With an origin marked on it, the edges are measured from the origin;
+  without one, the width stays centred on the path;
+- **Fit to rails**: *stretch* fits only the railed direction (the profile keeps its width while
+  its height follows the rails); *uniform* scales the whole profile with the rails.
+
+Rails are smoothed like any curve (the drawing's *Smoothing*), so pen tremor doesn't show.
+
 ### Puffed outlines: one drawing, an organic body
 
 Any front, side or top drawing can **Puff**: its outline is blown up like a cushion, thickest
@@ -412,7 +429,7 @@ If you drew a view mirrored (e.g. a left side view), tick **Mirror left/right**.
 python -m sketchcad build myring.sketchcad.json -o ring.3mf -o ring.step --check
 python examples/make_ring_example.py examples/ring   # generate the demo drawings above
 python examples/make_sweeps.py examples/sweeps        # the sweep and repeat examples
-python examples/make_shapes.py examples/shapes        # coil, wave band, chain, cuff, leaf, cup
+python examples/make_shapes.py examples/shapes        # coil, wave, chain, cuff, leaf, cup, two-rail band, horn
 ```
 
 ## Limits of this first version

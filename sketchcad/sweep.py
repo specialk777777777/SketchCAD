@@ -98,7 +98,57 @@ def trace_centerline(ink: np.ndarray) -> tuple[np.ndarray, bool]:
     if n < 2:
         raise SweepError("No line found in the path drawing.")
     big = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    stroke = (lab == big).astype(np.uint8)
+    return _trace_stroke((lab == big).astype(np.uint8))
+
+
+def trace_lines(ink: np.ndarray) -> list[tuple[np.ndarray, bool]]:
+    """The biggest stroke traced, plus a second one if the drawing has two lines of about the same
+    size (two rails). Small marks (a flick, a note) are left out."""
+    n, lab, stats, _ = cv2.connectedComponentsWithStats((ink > 0).astype(np.uint8), connectivity=8)
+    if n < 2:
+        raise SweepError("No line found in the path drawing.")
+    order = 1 + np.argsort(-stats[1:, cv2.CC_STAT_AREA])
+    first = _trace_stroke((lab == order[0]).astype(np.uint8))
+    out = [first]
+    if len(order) > 1 and stats[order[1], cv2.CC_STAT_AREA] >= 0.25 * stats[order[0], cv2.CC_STAT_AREA]:
+        try:
+            second = _trace_stroke((lab == order[1]).astype(np.uint8))
+        except SweepError:
+            return out
+        if _length(second[0], second[1]) >= 0.4 * _length(first[0], first[1]) and second[1] == first[1]:
+            out.append(second)
+    return out
+
+
+def _length(pts: np.ndarray, closed: bool) -> float:
+    p = np.vstack([pts, pts[:1]]) if closed else pts
+    return float(np.linalg.norm(np.diff(p, axis=0), axis=1).sum())
+
+
+def _resample(pts: np.ndarray, closed: bool, n: int) -> np.ndarray:
+    p = np.vstack([pts, pts[:1]]) if closed else pts
+    s = np.concatenate([[0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
+    t = np.linspace(0, s[-1], n, endpoint=not closed)
+    return np.stack([np.interp(t, s, p[:, k]) for k in range(2)], 1)
+
+
+def midline(a: np.ndarray, b: np.ndarray, closed: bool, n: int = 800) -> np.ndarray:
+    """The line halfway between two rails: each point of rail a paired with the nearest point of
+    rail b. Follows a's order."""
+    A, B = _resample(a, closed, n), _resample(b, closed, 4 * n)
+    d = ((A[:, None, :] - B[None, :, :]) ** 2).sum(-1)
+    M = 0.5 * (A + B[np.argmin(d, axis=1)])
+    k = 7                       # smooth the pairing's small jumps
+    if closed:
+        M = np.stack([np.convolve(np.pad(M[:, j], k, mode="wrap"), np.ones(2 * k + 1) / (2 * k + 1), "valid")
+                      for j in range(2)], 1)
+    else:
+        M = np.stack([np.convolve(np.pad(M[:, j], k, mode="edge"), np.ones(2 * k + 1) / (2 * k + 1), "valid")
+                      for j in range(2)], 1)
+    return M
+
+
+def _trace_stroke(stroke: np.ndarray) -> tuple[np.ndarray, bool]:
     # A loop drawn as one stroke encloses paper: its centre line is the middle of the band.
     holes = _enclosed(stroke)
     sk = skeleton(stroke)
@@ -140,16 +190,28 @@ def _enclosed(stroke: np.ndarray) -> np.ndarray | None:
     return c
 
 
-def path_pixels(view, gray: np.ndarray) -> tuple[np.ndarray, bool]:
-    """The path drawing's centre line in full-image pixel coords, and whether it is closed."""
+def path_lines(view, gray: np.ndarray) -> tuple[np.ndarray, bool, list[np.ndarray] | None]:
+    """(centre line, closed, rails) in full-image pixel coords. A path drawn as one line is its own
+    centre line (rails None). Drawn as two lines (two rails: the inside and outside of a band, the
+    two edges of a shank), the centre line runs halfway between them and the rails are returned."""
     from .silhouette import view_ink
     ink, f = view_ink(view, gray)
     if view.close_gaps > 0:
         g = view.close_gaps
         ink = cv2.morphologyEx(ink, cv2.MORPH_CLOSE,
                                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1, 2 * g + 1)))
-    pts, closed = trace_centerline(ink)
-    return pts / f, closed
+    lines = trace_lines(ink)
+    if len(lines) == 1:
+        pts, closed = lines[0]
+        return pts / f, closed, None
+    (a, closed), (b, _) = lines
+    return midline(a, b, closed) / f, closed, [a / f, b / f]
+
+
+def path_pixels(view, gray: np.ndarray) -> tuple[np.ndarray, bool]:
+    """The path drawing's centre line in full-image pixel coords, and whether it is closed."""
+    pts, closed, _ = path_lines(view, gray)
+    return pts, closed
 
 
 # ----------------------------------------------------------------------------- path geometry
@@ -245,6 +307,109 @@ class PathCurve:
         self.s = np.concatenate([[0], np.cumsum(seg3)])
         self.length = float(self.s[-1])
         self._frames()
+        self._turns = turns
+        # ---- rails
+        self.rails = None
+        if len(pv.outlines_mm) >= 3:
+            self.rails = self._rail_offsets([pv.outlines_mm[1][0], pv.outlines_mm[2][0]])
+        self.width = self._width_rails(project, warnings) if getattr(v, "width_rails", "") else None
+
+    def _rail_offsets(self, rails):
+        """(lo, hi) per poly2 point: where the two rails cross the line through the path point at
+        right angles to it, measured along the profile's up direction (Nl, in the drawing's plane)."""
+        P2 = self.poly2
+        if self.closed or bool(self.pv.path_closed):
+            T2 = np.roll(P2[:-1], -1, 0) - np.roll(P2[:-1], 1, 0)
+            T2 = np.vstack([T2, T2[:1]])
+        else:
+            T2 = np.gradient(P2, axis=0)
+        T2 /= np.maximum(np.linalg.norm(T2, axis=1, keepdims=True), 1e-12)
+        T3 = T2[:, 0:1] * self.right + T2[:, 1:2] * self.up
+        Nl3 = np.cross(T3, self.nrm)
+        Nl2 = np.stack([Nl3 @ self.right, Nl3 @ self.up], 1)
+        offs = []
+        px = 0.5 * (self.pv.umap.mean_scale() + self.pv.vmap.mean_scale())
+        for r in rails:
+            closed = bool(self.pv.path_closed)
+            R = _resample(_fair_rail(r, closed, self.pv.view, px), closed, 3000)
+            t = np.empty(len(P2))
+            for i0 in range(0, len(P2), 200):
+                sl = slice(i0, i0 + 200)
+                D = R[None, :, :] - P2[sl, None, :]                     # (m, 3000, 2)
+                dist = np.linalg.norm(D, axis=2)
+                along = np.abs((D * T2[sl, None, :]).sum(2))
+                near = dist <= 1.5 * dist.min(1, keepdims=True) + 1e-9
+                j = np.argmin(np.where(near, along, np.inf), axis=1)
+                t[sl] = (D[np.arange(len(j)), j] * Nl2[sl]).sum(1)
+            offs.append(t)
+        lo, hi = np.minimum(*offs), np.maximum(*offs)
+        return self.s2 / self.s2[-1], lo, hi
+
+    def _width_rails(self, project, warnings):
+        """(fractions, lo, hi) in mm across the path's plane, from the width-rails drawing."""
+        gid = self.pv.view.width_rails
+        gv = project.view_by_id(gid) if project is not None else None
+        label = self.pv.label
+        if gv is None or gv.kind != "path":
+            warnings.append(f"{label}: its width rails must be a path drawing (Kind: path).")
+            return None
+        from .geometry import prepare
+        try:
+            gp = prepare(project, [gv])[0]
+        except Exception as ex:
+            warnings.append(f"{label}: couldn't read its width rails ({ex}).")
+            return None
+        if len(gp.outlines_mm) >= 3:
+            a, b = gp.outlines_mm[1][0], gp.outlines_mm[2][0]
+        elif gp.path_closed:
+            a = b = None                    # one closed outline: its top and bottom at each x
+            c = gp.outlines_mm[0][0]
+        else:
+            warnings.append(f"{label}: width rails are two lines (or one closed outline), drawn left to "
+                            "right along the path.")
+            return None
+        px = 0.5 * (gp.umap.mean_scale() + gp.vmap.mean_scale())
+        f = np.linspace(0, 1, 400)
+        if a is None:
+            c = _fair_rail(c, True, gv, px)
+            x0, x1 = c[:, 0].min(), c[:, 0].max()
+            # an outline's ends are its short sides, rounded over by the pen and the curve fit:
+            # read it away from them and bridge the ends (round the loop on a closed path)
+            lo, hi = _crossings(c, x0 + f * (x1 - x0))
+            keep = (f >= 0.03) & (f <= 0.97)
+            per = 1.0 if bool(self.pv.path_closed) else None
+            lo = np.interp(f, f[keep], lo[keep], period=per)
+            hi = np.interp(f, f[keep], hi[keep], period=per)
+        else:
+            a, b = _fair_rail(a, False, gv, px), _fair_rail(b, False, gv, px)
+            x0 = min(a[:, 0].min(), b[:, 0].min())
+            x1 = max(a[:, 0].max(), b[:, 0].max())
+            xs = x0 + f * (x1 - x0)
+            ya = np.interp(xs, *_sorted_xy(a))
+            yb = np.interp(xs, *_sorted_xy(b))
+            lo, hi = np.minimum(ya, yb), np.maximum(ya, yb)
+        if not gv.origin:              # no origin marked: the width is centred on the path
+            m = 0.5 * (lo + hi)
+            lo, hi = lo - m, hi - m
+        return f, lo, hi
+
+    def _frac2(self, frac: float) -> float:
+        """Fraction along the drawn (first) loop for a fraction of the whole path."""
+        if bool(self.pv.path_closed) and not self.planar:
+            return (frac * self._turns) % 1.0 if self._turns != 1.0 else frac
+        return frac
+
+    def rails_at(self, frac: float):
+        """((lo, hi) along the profile's up, (lo, hi) along its horizontal) in mm, either None."""
+        up = across = None
+        if self.rails is not None:
+            f2, lo, hi = self.rails
+            g = self._frac2(frac)
+            up = (float(np.interp(g, f2, lo)), float(np.interp(g, f2, hi)))
+        if self.width is not None:
+            f, lo, hi = self.width
+            across = (float(np.interp(frac, f, lo)), float(np.interp(frac, f, hi)))
+        return up, across
 
     def _graph(self, project, warnings):
         """(fractions, heights mm) of the height graph drawing, or None."""
@@ -332,6 +497,38 @@ class PathCurve:
         return float(100.0 * f)
 
 
+def _fair_rail(r: np.ndarray, closed: bool, view, px: float) -> np.ndarray:
+    """A hand-drawn rail as a fair curve (pen tremor would otherwise show as lumps)."""
+    L = _length(r, closed)
+    tol, fair, spacing = fit_params(L, view.smoothing, px)
+    try:
+        return eval_bspline(fair_fit(r, closed, tol, fair, spacing), 1500)
+    except Exception:
+        return r
+
+
+def _crossings(loop: np.ndarray, xs: np.ndarray):
+    """Lowest and highest y where a closed outline crosses each vertical line x."""
+    p, q = loop, np.roll(loop, -1, 0)
+    lo, hi = np.empty(len(xs)), np.empty(len(xs))
+    for k, x in enumerate(xs):
+        m = (np.minimum(p[:, 0], q[:, 0]) <= x) & (np.maximum(p[:, 0], q[:, 0]) > x)
+        if not m.any():
+            lo[k] = hi[k] = np.nan
+            continue
+        t = (x - p[m, 0]) / (q[m, 0] - p[m, 0])
+        y = p[m, 1] + t * (q[m, 1] - p[m, 1])
+        lo[k], hi[k] = y.min(), y.max()
+    ok = ~np.isnan(lo)
+    idx = np.arange(len(xs))
+    return np.interp(idx, idx[ok], lo[ok]), np.interp(idx, idx[ok], hi[ok])
+
+
+def _sorted_xy(c: np.ndarray):
+    o = np.argsort(c[:, 0], kind="stable")
+    return c[o, 0], c[o, 1]
+
+
 # ----------------------------------------------------------------------------- sweeping
 def _profile_loops(pv):
     """The profile's outer loop and holes (centred mm, profile's own u right / v up)."""
@@ -354,7 +551,8 @@ def sweep_body(path_pv, profiles: list, project, warnings: list[str]) -> cq.Shap
                         f"{twist:g}° was rounded to {new:g}°.")
         twist = new
     profiles = sorted(profiles, key=lambda p: p.station)
-    if len(profiles) == 1 and abs(twist) < 1e-9 and abs(taper - 1.0) < 1e-9 and path.planar:
+    if len(profiles) == 1 and abs(twist) < 1e-9 and abs(taper - 1.0) < 1e-9 and path.planar \
+            and path.rails is None and path.width is None:
         try:
             return _pipe(path, profiles[0], warnings)
         except Exception as ex:                       # fall back to the lofted sweep
@@ -404,6 +602,45 @@ def _pipe(path: PathCurve, pf, warnings: list[str]) -> cq.Shape:
     return body
 
 
+def periodic_tube(G: np.ndarray) -> cq.Shape:
+    """A closed sweep as one smooth surface, periodic both ways (round the profile and round the
+    path), so it has no seam where the loft would start and end. G: (stations, profile points, 3),
+    interpolated exactly by a cubic B-spline whose poles are found by FFT (the periodic cubic
+    B-spline's pole-to-point matrix is circulant)."""
+    from OCP.Geom import Geom_BSplineSurface
+    from OCP.TColgp import TColgp_Array2OfPnt
+    from OCP.TColStd import TColStd_Array1OfReal, TColStd_Array1OfInteger
+    from OCP.gp import gp_Pnt
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeSolid
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Shell
+    from OCP.ShapeFix import ShapeFix_Solid
+    n, m, _ = G.shape
+    lu = (4 + 2 * np.cos(2 * np.pi * np.arange(n) / n)) / 6
+    lv = (4 + 2 * np.cos(2 * np.pi * np.arange(m) / m)) / 6
+    F = np.fft.fft2(G, axes=(0, 1)) / (lu[:, None, None] * lv[None, :, None])
+    P = np.real(np.fft.ifft2(F, axes=(0, 1)))
+    poles = TColgp_Array2OfPnt(1, n, 1, m)
+    for i in range(n):
+        for j in range(m):
+            poles.SetValue(i + 1, j + 1, gp_Pnt(*map(float, P[i, j])))
+    def knots(k):
+        K = TColStd_Array1OfReal(1, k + 1); M = TColStd_Array1OfInteger(1, k + 1)
+        for i in range(k + 1):
+            K.SetValue(i + 1, float(i)); M.SetValue(i + 1, 1)
+        return K, M
+    uk, um = knots(n); vk, vm = knots(m)
+    surf = Geom_BSplineSurface(poles, uk, vk, um, vm, 3, 3, True, True)
+    face = BRepBuilderAPI_MakeFace(surf, 1e-6).Face()
+    sh = TopoDS_Shell(); b = BRep_Builder(); b.MakeShell(sh); b.Add(sh, face)
+    so = BRepBuilderAPI_MakeSolid(sh).Solid()
+    fx = ShapeFix_Solid(so); fx.Perform()
+    s = cq.Shape.cast(fx.Solid())
+    if s.Volume() < 0:
+        s = cq.Shape.cast(s.wrapped.Reversed())
+    return s
+
+
 N_SWEEP_PROFILE = 96
 
 
@@ -441,6 +678,8 @@ def _lofted(path: PathCurve, profiles: list, project, twist: float, taper: float
     period = 100.0 if path.closed else None
     fracs = np.linspace(0, 1, n, endpoint=not path.closed)
 
+    uniform = getattr(path.pv.view, "rail_fit", "stretch") == "uniform"
+
     def section(loops, f):
         pc = 100.0 * f
         prof = blend(xs, loops, pc, st.blend, period=period) if len(loops) > 1 else loops[0]
@@ -448,13 +687,39 @@ def _lofted(path: PathCurve, profiles: list, project, twist: float, taper: float
             k = 1.0 + (taper - 1.0) * 0.5 * (1 - math.cos(2 * math.pi * f))
         else:
             k = 1.0 + (taper - 1.0) * f
+        q = prof * k
+        up, across = path.rails_at(f)
+        if up is not None or across is not None:
+            # fit the profile between the rails, by the outer loop's extent (holes follow it)
+            ref = (blend(xs, outers, pc, st.blend, period=period) if len(outers) > 1 else outers[0]) * k
+            (u0, v0), (u1, v1) = ref.min(0), ref.max(0)
+            su = sv = None
+            if up is not None:
+                sv = (up[1] - up[0]) / max(v1 - v0, 1e-9)
+                q = np.stack([q[:, 0], up[0] + (q[:, 1] - v0) * sv], 1)
+            if across is not None:
+                su = (across[1] - across[0]) / max(u1 - u0, 1e-9)
+                q = np.stack([across[0] + (q[:, 0] - u0) * su, q[:, 1]], 1)
+            if uniform and (su is None) != (sv is None):
+                if su is None:                     # rails across the band only: scale the width too
+                    q = np.stack([q[:, 0] * sv, q[:, 1]], 1)
+                else:
+                    vm = 0.5 * (v0 + v1)
+                    q = np.stack([q[:, 0], vm + (q[:, 1] - vm) * su], 1)
         a = math.radians(twist * f)
         R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
-        q = (prof * k) @ R.T
+        q = q @ R.T
         P, T, Nl, N = path.frame_at(f)
         return _place(q, P, N, Nl)
 
     def loft(loops) -> cq.Shape:
+        if path.closed and st.loft_smooth:
+            try:
+                tube = periodic_tube(np.stack([section(loops, f) for f in fracs]))
+                if tube.isValid() and tube.Volume() > 0:
+                    return tube
+            except Exception:
+                pass                      # fall back to a lofted ring of sections
         wires = [_wire_from_pts(section(loops, f), True) for f in fracs]
         if path.closed:
             wires.append(wires[0])

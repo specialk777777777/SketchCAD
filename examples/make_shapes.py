@@ -8,6 +8,11 @@
   leaf.sketchcad.json    a leaf pendant: one outline, puffed (soft, flat back)
   cup.sketchcad.json     a band with a bezel cup: the cup step is hollowed (0.6 mm wall, open on
                          top) and its join with the band rounded
+  flare.sketchcad.json   a two-rail sweep: a ring drawn as its inside and outside circles (the outside
+                         set high, so the band thickens toward the top) and width rails that widen it
+                         from 2.5 mm at the bottom to 6 mm at the top
+  horn.sketchcad.json    an open two-rail sweep: a round wire fitted between two diverging lines,
+                         scaled uniformly, so it swells from under 1 mm to 4 mm
 
 Run:  python examples/make_shapes.py examples/shapes
 """
@@ -141,9 +146,48 @@ def cup(out):
     Project([front, side, cfront, ctop], steps=[band, head]).save(f"{out}/cup.sketchcad.json")
 
 
+def flare(out):
+    img = paper()
+    stroke(img, ellipse_pts(C, C, 255, 255))                # inside, Ø 17 at 30 px/mm
+    stroke(img, ellipse_pts(C, C - 24, 315, 315))           # outside Ø 21, 0.8 mm high
+    band = View(save(out, "flare_rails", img), "path", "Band rails", section_plane="front", origin=[C, C],
+                dimensions=[Dimension(C - 255, C, C + 255, C, 17.0, "d", "inside")])
+    # width along the band, left (12 o'clock) to right (back to 12 o'clock): 6 mm, 2.5 at the bottom
+    img = paper()
+    t = np.linspace(0, 1, 200)
+    w = 2.5 + 3.5 * (np.cos(2 * np.pi * t) + 1) / 2
+    x, s = 100 + 700 * t, 40
+    stroke(img, np.vstack([np.stack([x, C - w / 2 * s], 1), np.stack([x[::-1], (C + w / 2 * s)[::-1]], 1)]))
+    width = View(save(out, "flare_width", img), "path", "Band width (rails)", use_in_model=False,
+                 dimensions=[Dimension(60, C - 3 * s, 60, C + 3 * s, 6.0, "v", "width at the top"),
+                             Dimension(100, 750, 800, 750, 66.0, "h", "any length")])
+    band.width_rails = width.id
+    img = paper()
+    xs = np.linspace(C - 150, C + 150, 60)
+    top = C + 100 - 200 * np.sqrt(np.clip(1 - ((xs - C) / 150) ** 2, 0, 1))
+    stroke(img, np.vstack([np.stack([xs, top], 1), [[C + 150, C + 100], [C - 150, C + 100]]]))
+    prof = View(save(out, "flare_profile", img), "section", "Band profile (D shape)", section_plane="side",
+                section_mode="sweep", parent=band.id,
+                dimensions=[Dimension(C - 150, C + 160, C + 150, C + 160, 3.0, "h", "w"),
+                            Dimension(C + 200, C - 100, C + 200, C + 100, 2.0, "v", "t")])
+    Project([band, width, prof]).save(f"{out}/flare.sketchcad.json")
+
+
+def horn(out):
+    img = paper()
+    x = np.linspace(100, 800, 200)
+    stroke(img, np.stack([x, np.full_like(x, C)], 1), closed=False)
+    stroke(img, np.stack([x, C + 15 + 55 * ((x - 100) / 700) ** 1.5], 1), closed=False)
+    rails = View(save(out, "horn_rails", img), "path", "Horn rails", section_plane="front",
+                 dimensions=[Dimension(100, 300, 800, 300, 40.0, "h", "length")])
+    wire = round_profile(out, "horn_wire", 1.0, rails)
+    rails.rail_fit = "uniform"
+    Project([rails, wire]).save(f"{out}/horn.sketchcad.json")
+
+
 def main(out):
     os.makedirs(out, exist_ok=True)
-    for f in (coil, wave, chain, cuff, leaf, cup):
+    for f in (coil, wave, chain, cuff, leaf, cup, flare, horn):
         f(out)
     print("wrote", out)
 

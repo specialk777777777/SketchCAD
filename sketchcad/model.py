@@ -27,6 +27,7 @@ VIEW_KINDS = ("front", "side", "top", "section", "path", "detail", "reference")
 #            an offset in mm along the plane's normal. All loft sections in the same plane
 #            are blended into one body.
 #   sweep    a profile carried along a path drawing (see sweep.py); `station` is % along the path
+RAIL_FITS = ("stretch", "uniform")
 SECTION_MODES = ("auto", "extrude", "revolve", "loft", "sweep")
 # Curve fitting for outlines.
 #   corners  keeps sharp corners sharp, straight runs straight, smooth curves elsewhere
@@ -179,6 +180,14 @@ class View:
     turns: float = 1.0
     rise: float = 0.0
     height_graph: str = ""
+    # Two-rail sweeps. A path drawn as two lines (rails) has its centre line halfway between them,
+    # and the profile is fitted between the rails at every station: its bottom on one rail, its
+    # top on the other (the inside and outside of a band, so its thickness follows the drawing).
+    # `width_rails` (the id of another path drawing with two lines, or one closed outline, read
+    # left to right along the path) sets the profile's width the same way. `rail_fit`: "stretch"
+    # fits only the railed direction(s); "uniform" scales the whole profile with the rails.
+    width_rails: str = ""
+    rail_fit: str = "stretch"
     # Front / side / top views: puff the outline into a rounded body `puff` mm thick at its
     # thickest (see puff.py): profile "full", "soft" or "rim", over an edge `puff_edge` mm wide
     # (0 = all the way to the middle), on "both" sides or the "front" only (flat back).
