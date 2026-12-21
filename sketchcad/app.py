@@ -52,6 +52,10 @@ KIND_HELP = {
                "station of a blend between several sections (around the axis: station = angle, "
                "clockwise from 12 o'clock in the front view; no axis: station = mm along the "
                "plane's normal); 'extrude' pushes it straight through.",
+    "path": "Path: one line drawn in the chosen plane (open, or closed like a ring's circumference), "
+            "traced along the middle of the stroke. Sections set to 'sweep' are carried along it: "
+            "their origin rides on the line, their top points away from it (outward on a closed path). "
+            "Several profiles blend along the path; place each with a Section line on the path.",
     "detail": "Detail view: kept with the project for reference, not used for geometry yet.",
     "reference": "Reference image: not used for geometry.",
 }
@@ -1885,6 +1889,20 @@ class MainWindow(QMainWindow):
         self.f_station.setRange(-10000, 10000)
         self.f_station.setDecimals(2)
         self.f_station.valueChanged.connect(self.on_props)
+        self.f_twist = QDoubleSpinBox()
+        self.f_twist.setRange(-7200, 7200)
+        self.f_twist.setDecimals(1)
+        self.f_twist.setSuffix("°")
+        self.f_twist.setToolTip("Turn the swept profile this much from one end of the path to the other\n"
+                                "(a closed path: whole turns, 360° each). Twisted wire, rope effects.")
+        self.f_taper = QDoubleSpinBox()
+        self.f_taper.setRange(1, 1000)
+        self.f_taper.setDecimals(1)
+        self.f_taper.setSuffix(" %")
+        self.f_taper.setToolTip("Size of the profile at the end of the path (a closed path: at the far side,\n"
+                                "halfway round), as % of its drawn size. 100 = no taper.")
+        for sp in (self.f_twist, self.f_taper):
+            sp.valueChanged.connect(self.on_props)
         self.f_fit = QComboBox()
         self.f_fit.addItems(FIT_MODES)
         self.f_fit.setToolTip("corners: keep sharp corners and straight runs, smooth curves elsewhere\n"
@@ -1925,8 +1943,12 @@ class MainWindow(QMainWindow):
         f.addRow("Kind", self.f_kind)
         f.addRow("Section plane", self.f_plane)
         f.addRow("Section makes", self.f_mode)
-        f.addRow("Loft station", self.f_station)
+        self.f_station_label = QLabel("Loft station")
+        f.addRow(self.f_station_label, self.f_station)
         f.addRow(self.f_follow)
+        self.f_twist_label, self.f_taper_label = QLabel("Twist"), QLabel("Taper to")
+        f.addRow(self.f_twist_label, self.f_twist)
+        f.addRow(self.f_taper_label, self.f_taper)
         f.addRow(self.f_help)
         f.addRow(self.f_use)
         f.addRow(self.f_flip_h)
@@ -2674,7 +2696,8 @@ class MainWindow(QMainWindow):
             return
         widgets = (self.f_name, self.f_kind, self.f_plane, self.f_use, self.f_flip_h, self.f_flip_v,
                    self.f_holes, self.f_thresh, self.f_gaps, self.f_mode, self.f_station, self.f_follow,
-                   self.f_fit, self.f_smoothing, self.f_corner, self.f_step, self.f_snap, self.f_sym)
+                   self.f_fit, self.f_smoothing, self.f_corner, self.f_step, self.f_snap, self.f_sym,
+                   self.f_twist, self.f_taper)
         for wd in widgets:
             wd.blockSignals(True)
         self.f_step.clear()
@@ -2695,6 +2718,8 @@ class MainWindow(QMainWindow):
         self.f_mode.setCurrentText(v.section_mode)
         self.f_station.setValue(v.station)
         self.f_follow.setChecked(v.follow_path)
+        self.f_twist.setValue(v.twist)
+        self.f_taper.setValue(v.taper)
         self.f_fit.setCurrentText(v.fit if v.smooth else "lines")
         self.f_smoothing.setValue(v.smoothing)
         self.f_corner.setValue(int(v.corner_angle))
@@ -2714,13 +2739,19 @@ class MainWindow(QMainWindow):
         if not v:
             return
         sec = v.kind == "section"
-        self.f_plane.setEnabled(sec)
+        path = v.kind == "path"
+        self.f_plane.setEnabled(sec or path)
         self.f_mode.setEnabled(sec)
+        sweep = sec and v.section_mode == "sweep"
         loft = sec and v.section_mode == "loft"
-        self.f_station.setEnabled(loft and not (v.parent and v.marker))
+        self.f_station.setEnabled((loft or sweep) and not (v.parent and v.marker))
         self.f_station.setToolTip("Set by the section line on its main view" if v.parent and v.marker
+                                  else "Typed station: % along the path from its start" if sweep
                                   else "Typed station: degrees around the axis, or mm along the normal")
-        self.f_station.setSuffix("°" if v.axis else " mm")
+        self.f_station.setSuffix(" %" if sweep else "°" if v.axis else " mm")
+        self.f_station_label.setText("Path station" if sweep else "Loft station")
+        for wdg in (self.f_twist, self.f_taper, self.f_twist_label, self.f_taper_label):
+            wdg.setVisible(path)
         self.f_follow.setEnabled(loft and bool(v.axis))
         self.f_help.setText(KIND_HELP.get(v.kind, ""))
 
@@ -2744,6 +2775,8 @@ class MainWindow(QMainWindow):
         v.section_mode = self.f_mode.currentText()
         v.station = self.f_station.value()
         v.follow_path = self.f_follow.isChecked()
+        v.twist = self.f_twist.value()
+        v.taper = self.f_taper.value()
         v.threshold = self.f_thresh.value()
         v.close_gaps = self.f_gaps.value()
         new_step = self.project.steps[self.f_step.currentIndex()] if self.f_step.currentIndex() >= 0 else None
@@ -2789,6 +2822,9 @@ class MainWindow(QMainWindow):
 
     def refresh_outline(self):
         v = self.current
+        if v is not None and v.kind == "path":
+            self._show_path(v)
+            return
         geo = v is not None and v.kind in ("front", "side", "top", "section")
         if not geo or not self.show_outline.isChecked():
             self.canvas.set_outline(None)
@@ -2826,6 +2862,39 @@ class MainWindow(QMainWindow):
         except Exception as ex:
             self.canvas.set_outline(None)
             self.statusBar().showMessage(f"Outline failed: {ex}")
+
+    def _show_path(self, v: View):
+        """A path drawing: the traced centre line (green), its start (red dot) and direction."""
+        from .curves import Segment
+        from .sweep import SweepError, path_pixels
+        self.canvas.set_outline(None)
+        self.canvas.snap_points = []
+        self._update_origin_banner()
+        if not self.show_outline.isChecked():
+            self.canvas.set_fit(None)
+            return
+        try:
+            pts, closed = path_pixels(v, cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE))
+        except SweepError as ex:
+            self.canvas.set_fit(None)
+            self.statusBar().showMessage(f"{v.name or 'Path'}: {ex}", 8000)
+            return
+        if closed:
+            # same start and direction as the sweep: 12 o'clock, clockwise on screen
+            x, y = pts[:, 0], pts[:, 1]
+            if float(np.dot(x, np.roll(y, -1)) - np.dot(np.roll(x, -1), y)) < 0:   # y down: > 0 = clockwise
+                pts = pts[::-1]
+            c = pts.mean(0)
+            i = int(np.argmin(np.abs(np.arctan2(pts[:, 0] - c[0], c[1] - pts[:, 1]))))
+            pts = np.vstack([np.roll(pts, -i, 0)])
+        elif pts[0, 0] > pts[-1, 0]:
+            pts = pts[::-1]
+        step = max(1, len(pts) // 600)
+        seg = Segment("spline", np.vstack([pts[::step], pts[-1:]] if not closed else [pts[::step], pts[:1]]))
+        self.canvas.set_fit([[seg]])
+        self.statusBar().showMessage(
+            f"{v.name or 'Path'}: {'closed' if closed else 'open'} path traced. The red dot is its start "
+            "(station 0 %); stations run " + ("clockwise." if closed else "from there to the other end."), 6000)
 
     def _approx_mm_per_px(self, v: View) -> float:
         hints = [d.value / d.pixel_length() for d in v.dimensions if d.pixel_length() > 0]
@@ -2917,18 +2986,23 @@ class MainWindow(QMainWindow):
                 return
             child = View(f, want, os.path.splitext(os.path.basename(f))[0], step=parent.step)
             if want == "section":
-                child.section_mode = "loft"
-                child.section_plane = "side" if parent.kind == "front" else "front"
+                child.section_mode = "sweep" if parent.kind == "path" else "loft"
+                pk = parent.section_plane if parent.kind == "path" else parent.kind
+                child.section_plane = "side" if pk == "front" else "front"
             self.project.views.append(child)
         else:
             child = cands[labels.index(choice)]
         child.parent, child.marker = parent.id, marker
-        if want == "section" and child.section_mode == "auto":
+        if want == "section" and parent.kind == "path":
+            child.section_mode = "sweep"
+        elif want == "section" and child.section_mode in ("auto", "sweep"):
             child.section_mode = "loft"
         self._mark_dirty()
         self._refresh_tree()
         self.canvas.redraw_overlays()
-        hint = ("Now open the section and draw its revolve axis if it goes around the ring."
+        hint = ("The section line sets where along the path this profile sits. Mark the profile's origin "
+                "at the point that should ride on the path." if want == "section" and parent.kind == "path" else
+                "Now open the section and draw its revolve axis if it goes around the ring."
                 if want == "section" and not child.axis else
                 "Now open the detail and draw its Detail boundary circle around the same area."
                 if want == "detail" and not child.boundary else "")

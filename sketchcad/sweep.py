@@ -1,0 +1,361 @@
+"""Sweeps: one drawing carried along another.
+
+A *path* drawing is a single line drawn in a front, side or top plane: open (a wire, a bypass
+shank, a curl of filigree) or closed (a ring's circumference, a bezel's outline). Its centre
+line is traced from the ink, so it is drawn as one stroke, not as an outline. One or more
+*profile* drawings (sections set to "sweep") are carried along it:
+
+* the profile's origin (marked, or the middle of its outline) rides on the path;
+* the profile's horizontal runs across the path's plane (along the plane's normal), its
+  vertical points away from the path to the left of travel; on a closed path that is outward,
+  so a ring shank's profile is drawn upright with the outside of the ring at the top;
+* several profiles are blended along the path at their stations (% of the path's length from
+  its start: 12 o'clock going clockwise on a closed path, the left-hand end on an open one);
+* the path can twist the profile (degrees over the whole path; whole turns on a closed path)
+  and taper it (size at the end, or at the far side of a closed path, in %).
+
+A single profile with no twist or taper is swept exactly (OpenCASCADE pipe along the fitted path
+curve, sharp path corners kept as mitred corners); otherwise the profiles are placed at many
+stations and lofted.
+"""
+from __future__ import annotations
+
+import math
+
+import cv2
+import numpy as np
+import cadquery as cq
+
+from .curves import fair_fit, fit_outline, fit_params, eval_bspline, segments_to_polyline, signed_area
+
+
+class SweepError(Exception):
+    pass
+
+
+# ----------------------------------------------------------------------------- tracing
+def skeleton(mask: np.ndarray) -> np.ndarray:
+    """One-pixel-wide centre lines of a binary mask (Zhang-Suen thinning), bool."""
+    img = (mask > 0).astype(np.uint8)
+    img = np.pad(img, 1)
+    while True:
+        changed = False
+        for step in (0, 1):
+            P = img
+            p2, p3, p4 = P[:-2, 1:-1], P[:-2, 2:], P[1:-1, 2:]
+            p5, p6, p7 = P[2:, 2:], P[2:, 1:-1], P[2:, :-2]
+            p8, p9 = P[1:-1, :-2], P[:-2, :-2]
+            nb = [p2, p3, p4, p5, p6, p7, p8, p9]
+            B = sum(n.astype(np.int16) for n in nb)
+            seq = nb + [p2]
+            A = sum(((seq[i] == 0) & (seq[i + 1] == 1)).astype(np.int16) for i in range(8))
+            if step == 0:
+                c = (p2 * p4 * p6 == 0) & (p4 * p6 * p8 == 0)
+            else:
+                c = (p2 * p4 * p8 == 0) & (p2 * p6 * p8 == 0)
+            rm = (P[1:-1, 1:-1] == 1) & (B >= 2) & (B <= 6) & (A == 1) & c
+            if rm.any():
+                img[1:-1, 1:-1][rm] = 0
+                changed = True
+        if not changed:
+            break
+    return img[1:-1, 1:-1].astype(bool)
+
+
+_N8 = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
+
+
+def _graph(sk: np.ndarray):
+    ys, xs = np.nonzero(sk)
+    idx = {(int(y), int(x)): i for i, (y, x) in enumerate(zip(ys, xs))}
+    nbrs = [[] for _ in range(len(ys))]
+    for (y, x), i in idx.items():
+        for dy, dx in _N8:
+            j = idx.get((y + dy, x + dx))
+            if j is not None:
+                nbrs[i].append(j)
+    return np.stack([xs, ys], 1).astype(float), nbrs
+
+
+def _bfs(nbrs, start, alive):
+    from collections import deque
+    dist = {start: 0.0}
+    prev = {start: None}
+    q = deque([start])
+    while q:
+        a = q.popleft()
+        for b in nbrs[a]:
+            if alive[b] and b not in dist:
+                dist[b] = dist[a] + 1
+                prev[b] = a
+                q.append(b)
+    return dist, prev
+
+
+def trace_centerline(ink: np.ndarray) -> tuple[np.ndarray, bool]:
+    """(points (N, 2) x right / y down, closed) along the centre of the biggest stroke."""
+    n, lab, stats, _ = cv2.connectedComponentsWithStats((ink > 0).astype(np.uint8), connectivity=8)
+    if n < 2:
+        raise SweepError("No line found in the path drawing.")
+    big = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    stroke = (lab == big).astype(np.uint8)
+    # A loop drawn as one stroke encloses paper: its centre line is the middle of the band.
+    holes = _enclosed(stroke)
+    sk = skeleton(stroke)
+    pts, nbrs = _graph(sk)
+    if len(pts) < 4:
+        raise SweepError("The path drawing's line is too short.")
+    if holes is not None:
+        return holes, True
+    # An open stroke: the longest route through its centre line (the geodesic diameter), which
+    # leaves out short spurs (a pen flick, a blob) on the way.
+    alive = np.ones(len(pts), bool)
+    d1, _ = _bfs(nbrs, 0, alive)
+    far = max(d1, key=d1.get)
+    d2, prev = _bfs(nbrs, far, alive)
+    other = max(d2, key=d2.get)
+    path = [other]
+    while prev[path[-1]] is not None:
+        path.append(prev[path[-1]])
+    return pts[path], False
+
+
+def _enclosed(stroke: np.ndarray) -> np.ndarray | None:
+    """For a stroke that closes on itself: the loop along the middle of the stroke (contour of the
+    enclosed paper grown by half the stroke width), else None."""
+    h, w = stroke.shape
+    ff = np.pad(1 - stroke, 1, constant_values=1).astype(np.uint8)
+    cv2.floodFill(ff, None, (0, 0), 2)
+    inside = (ff[1:-1, 1:-1] == 1).astype(np.uint8)
+    if inside.sum() < 0.002 * h * w:
+        return None
+    n, lab, stats, _ = cv2.connectedComponentsWithStats(inside, connectivity=4)
+    k = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+    hole = (lab == k).astype(np.uint8)
+    dist = cv2.distanceTransform(stroke, cv2.DIST_L2, 5)
+    half = float(np.median(dist[skeleton(stroke)])) if stroke.any() else 1.0
+    grown = cv2.distanceTransform(1 - hole, cv2.DIST_L2, 5) <= half
+    cs, _ = cv2.findContours(grown.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    c = max(cs, key=cv2.contourArea)[:, 0, :].astype(float)
+    return c
+
+
+def path_pixels(view, gray: np.ndarray) -> tuple[np.ndarray, bool]:
+    """The path drawing's centre line in full-image pixel coords, and whether it is closed."""
+    from .silhouette import view_ink
+    ink, f = view_ink(view, gray)
+    if view.close_gaps > 0:
+        g = view.close_gaps
+        ink = cv2.morphologyEx(ink, cv2.MORPH_CLOSE,
+                               cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1, 2 * g + 1)))
+    pts, closed = trace_centerline(ink)
+    return pts / f, closed
+
+
+# ----------------------------------------------------------------------------- path geometry
+class PathCurve:
+    """A path in model space: the plane's axes, the fitted curve (as an OCC wire) and a dense
+    polyline with arc length, oriented as the module docstring says."""
+
+    def __init__(self, pv, warnings: list[str]):
+        from .geometry import AXIS_VEC, _faired, segments_wire
+        self.pv = pv
+        right, up, nrm = (AXIS_VEC[a] for a in pv.frame)
+        self.right, self.up, self.nrm = right, up, nrm
+        pts = pv.outlines_mm[0][0]
+        self.closed = bool(pv.path_closed)
+        px = 0.5 * (pv.umap.mean_scale() + pv.vmap.mean_scale())
+        v = pv.view
+        if self.closed:
+            if signed_area(pts) > 0:          # clockwise as seen in the drawing
+                pts = pts[::-1]
+            segs = fit_outline(pts, v.fit if v.smooth else "lines", v.smoothing, v.corner_angle,
+                               px_mm=px, snap=v.snap)
+            poly = segments_to_polyline(segs, per_spline=200)
+            if signed_area(poly) > 0:
+                poly = poly[::-1]
+            # start at 12 o'clock
+            c = poly.mean(0)
+            ang = np.arctan2(poly[:, 0] - c[0], poly[:, 1] - c[1])
+            poly = np.roll(poly, -int(np.argmin(np.abs(ang))), 0)
+            self.wire = segments_wire(segs, right, up)
+            self.poly2 = np.vstack([poly, poly[:1]])
+            self.sharp = any(s.kind == "line" for s in segs) and len(segs) > 1
+        else:
+            if pts[0, 0] > pts[-1, 0] + 1e-9 or (abs(pts[0, 0] - pts[-1, 0]) <= 1e-9 and pts[0, 1] < pts[-1, 1]):
+                pts = pts[::-1]
+            L = float(np.linalg.norm(np.diff(pts, axis=0), axis=1).sum())
+            tol, fair, spacing = fit_params(L, v.smoothing, px)
+            bs = fair_fit(pts, False, tol, fair, spacing)
+            from .geometry import bspline_edge
+            self.wire = cq.Wire.assembleEdges([bspline_edge(bs, right, up)])
+            self.poly2 = eval_bspline(bs, 1200)
+            self.sharp = False
+        seg = np.linalg.norm(np.diff(self.poly2, axis=0), axis=1)
+        self.s = np.concatenate([[0], np.cumsum(seg)])
+        self.length = float(self.s[-1])
+        if self.length <= 0:
+            raise SweepError(f"{pv.label}: the path has no length.")
+
+    def frame_at(self, frac: float):
+        """(point, tangent, left normal) in model space at a fraction 0..1 of the length."""
+        L = self.length
+        t = (frac % 1.0 if self.closed else min(max(frac, 0.0), 1.0)) * L
+        P = np.array([np.interp(t, self.s, self.poly2[:, k]) for k in range(2)])
+        h = min(0.01 * L, 0.5)
+        a = (t - h) % L if self.closed else max(t - h, 0.0)
+        b = (t + h) % L if self.closed else min(t + h, L)
+        A = np.array([np.interp(a, self.s, self.poly2[:, k]) for k in range(2)])
+        B = np.array([np.interp(b, self.s, self.poly2[:, k]) for k in range(2)])
+        T = B - A
+        T /= max(np.linalg.norm(T), 1e-12)
+        Nl = np.array([-T[1], T[0]])
+        to3 = lambda q: q[0] * self.right + q[1] * self.up
+        return to3(P), to3(T), to3(Nl)
+
+    def station_of(self, p2: np.ndarray) -> float:
+        """% along the path of the path point nearest p2 (centred drawing mm)."""
+        d = np.linalg.norm(self.poly2 - p2, axis=1)
+        return float(100.0 * self.s[int(np.argmin(d))] / self.length)
+
+
+# ----------------------------------------------------------------------------- sweeping
+def _profile_loops(pv):
+    """The profile's outer loop and holes (centred mm, profile's own u right / v up)."""
+    outer, holes = max(pv.outlines_mm, key=lambda oh: abs(signed_area(oh[0])))
+    return outer, holes
+
+
+def _place(q2: np.ndarray, P, N, Nl) -> np.ndarray:
+    return P[None, :] + q2[:, 0:1] * N[None, :] + q2[:, 1:2] * Nl[None, :]
+
+
+def sweep_body(path_pv, profiles: list, project, warnings: list[str]) -> cq.Shape:
+    path = PathCurve(path_pv, warnings)
+    v = path_pv.view
+    twist = float(v.twist)
+    taper = float(v.taper) / 100.0
+    if path.closed and abs(twist) > 1e-9 and abs(twist / 360.0 - round(twist / 360.0)) > 1e-6:
+        new = 360.0 * round(twist / 360.0)
+        warnings.append(f"{path_pv.label}: a closed path can only twist in whole turns; "
+                        f"{twist:g}° was rounded to {new:g}°.")
+        twist = new
+    profiles = sorted(profiles, key=lambda p: p.station)
+    if len(profiles) == 1 and abs(twist) < 1e-9 and abs(taper - 1.0) < 1e-9:
+        try:
+            return _pipe(path, profiles[0], warnings)
+        except Exception as ex:                       # fall back to the lofted sweep
+            warnings.append(f"{path_pv.label}: the exact sweep failed ({ex}); a lofted sweep was used.")
+    return _lofted(path, profiles, project, twist, taper, warnings)
+
+
+def _pipe(path: PathCurve, pf, warnings: list[str]) -> cq.Shape:
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_RightCorner, BRepBuilderAPI_RoundCorner
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_MakePipeShell
+    from OCP.gp import gp_Dir
+    from .geometry import _outline_wire
+    outer, holes = _profile_loops(pf)
+    P, T, Nl = path.frame_at(0.0)
+    N = path.nrm
+    px = 0.5 * (pf.umap.mean_scale() + pf.vmap.mean_scale())
+    zero = np.zeros(3)
+
+    def wire_at_start(loop):
+        w = _outline_wire(loop, pf.view, N, Nl, px, pf)
+        return w.translate(cq.Vector(*P)) if np.linalg.norm(P - zero) > 0 else w
+
+    def pipe(w: cq.Wire) -> cq.Shape:
+        mk = BRepOffsetAPI_MakePipeShell(path.wire.wrapped)
+        mk.SetMode(gp_Dir(*N))
+        mk.SetTransitionMode(BRepBuilderAPI_RightCorner if path.sharp else BRepBuilderAPI_RoundCorner)
+        mk.Add(w.wrapped, False, False)
+        mk.Build()
+        if not mk.IsDone():
+            raise SweepError("pipe not built")
+        mk.MakeSolid()
+        s = cq.Shape.cast(mk.Shape())
+        sol = s.Solids()
+        if not sol:
+            raise SweepError("no solid")
+        s = sol[0] if len(sol) == 1 else cq.Compound.makeCompound(sol)
+        if not s.isValid():
+            s = s.fix()
+        if not s.isValid():
+            raise SweepError("invalid solid")
+        if s.Volume() < 0:
+            raise SweepError("inside out")
+        return s
+
+    body = pipe(wire_at_start(outer))
+    for h in holes:
+        body = body.cut(pipe(wire_at_start(h)))
+    return body
+
+
+N_SWEEP_PROFILE = 96
+
+
+def _loft(wires: list[cq.Wire], ruled: bool) -> cq.Shape:
+    """Loft through sections whose points already correspond one to one. (OpenCASCADE's
+    compatibility check re-picks each section's start point, which scrambles a twisted sweep.)"""
+    from OCP.BRepOffsetAPI import BRepOffsetAPI_ThruSections
+    mk = BRepOffsetAPI_ThruSections(True, ruled, 1e-6)
+    for w in wires:
+        mk.AddWire(w.wrapped)
+    mk.CheckCompatibility(False)
+    mk.Build()
+    return cq.Shape.cast(mk.Shape())
+
+
+def _lofted(path: PathCurve, profiles: list, project, twist: float, taper: float,
+            warnings: list[str]) -> cq.Shape:
+    from .geometry import _canonical_profile, _faired, _wire_from_pts, blend
+    st = project.settings
+    xs = [float(p.station) for p in profiles]
+    if len(set(xs)) < len(xs):
+        raise SweepError("Two sweep profiles on the same path have the same station. Give each its own %.")
+    outers, holes = [], []
+    for pf in profiles:
+        o, hs = _profile_loops(pf)
+        outers.append(_canonical_profile(_faired(o, pf), N_SWEEP_PROFILE))
+        holes.append([_canonical_profile(_faired(h, pf), N_SWEEP_PROFILE) for h in hs])
+    hole_n = min(len(h) for h in holes)
+    if any(len(h) != hole_n for h in holes):
+        warnings.append(f"{path.pv.label}: the profiles have different numbers of holes; only "
+                        f"{hole_n} hole(s) are swept.")
+    # a station every ~1/3 of the profile size along the path, within sensible bounds
+    size = max(float(np.ptp(o, 0).max()) for o in outers)
+    n = int(np.clip(path.length / max(size / 3.0, 1e-3), max(16, st.loft_samples), 160))
+    period = 100.0 if path.closed else None
+    fracs = np.linspace(0, 1, n, endpoint=not path.closed)
+
+    def section(loops, f):
+        pc = 100.0 * f
+        prof = blend(xs, loops, pc, st.blend, period=period) if len(loops) > 1 else loops[0]
+        if path.closed:
+            k = 1.0 + (taper - 1.0) * 0.5 * (1 - math.cos(2 * math.pi * f))
+        else:
+            k = 1.0 + (taper - 1.0) * f
+        a = math.radians(twist * f)
+        R = np.array([[math.cos(a), -math.sin(a)], [math.sin(a), math.cos(a)]])
+        q = (prof * k) @ R.T
+        P, T, Nl = path.frame_at(f)
+        return _place(q, P, path.nrm, Nl)
+
+    def loft(loops) -> cq.Shape:
+        wires = [_wire_from_pts(section(loops, f), True) for f in fracs]
+        if path.closed:
+            wires.append(wires[0])
+        s = _loft(wires, not st.loft_smooth)
+        if not s.isValid():
+            s = s.fix()
+        return s
+
+    try:
+        body = loft(outers)
+        for j in range(hole_n):
+            body = body.cut(loft([h[j] for h in holes]))
+    except Exception as ex:
+        raise SweepError(f"Couldn't sweep along {path.pv.label} ({ex}). A tight bend for the profile's size "
+                         "is the usual cause: smooth the path, or make the profile smaller.")
+    return body

@@ -16,7 +16,7 @@ VIEW_FRAMES = {
     "top": ("X", "Y", "Z"),     # looking down along -Z
 }
 SECTION_PLANES = ("front", "side", "top")
-VIEW_KINDS = ("front", "side", "top", "section", "detail", "reference")
+VIEW_KINDS = ("front", "side", "top", "section", "path", "detail", "reference")
 
 # How a section view becomes 3D.
 #   auto     revolve if it has an axis, otherwise extrude through
@@ -26,7 +26,8 @@ VIEW_KINDS = ("front", "side", "top", "section", "detail", "reference")
 #            axis (clockwise from 12 o'clock as seen in the front view); without an axis it is
 #            an offset in mm along the plane's normal. All loft sections in the same plane
 #            are blended into one body.
-SECTION_MODES = ("auto", "extrude", "revolve", "loft")
+#   sweep    a profile carried along a path drawing (see sweep.py); `station` is % along the path
+SECTION_MODES = ("auto", "extrude", "revolve", "loft", "sweep")
 # Curve fitting for outlines.
 #   corners  keeps sharp corners sharp, straight runs straight, smooth curves elsewhere
 #   smooth   one smooth closed spline (corners get rounded)
@@ -163,8 +164,14 @@ class View:
     # Model origin (0, 0) in this image, [x, y] pixels; None = centre of the outline
     origin: Optional[list[float]] = None
     reliefs: list[Relief] = field(default_factory=list)
+    # Path drawings (kind "path"): the swept profile turns by `twist` degrees over the whole path
+    # and ends at `taper` % of its size (a closed path: at the far side, halfway round).
+    twist: float = 0.0
+    taper: float = 100.0
 
     def effective_section_mode(self) -> str:
+        if self.kind == "path":
+            return "path"
         if self.kind != "section":
             return "extrude"
         if self.section_mode == "auto":
@@ -173,7 +180,7 @@ class View:
 
     def frame(self):
         """(right_axis, up_axis, normal_axis) for this view in model space."""
-        key = self.section_plane if self.kind == "section" else self.kind
+        key = self.section_plane if self.kind in ("section", "path") else self.kind
         return VIEW_FRAMES.get(key)
 
 

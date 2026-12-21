@@ -34,7 +34,7 @@ from .scaling import AxisMap, solve_axis
 from .silhouette import Outline, filled_mask, outlines, symmetrize, view_ink
 
 AXIS_VEC = {"X": np.array([1.0, 0, 0]), "Y": np.array([0, 1.0, 0]), "Z": np.array([0, 0, 1.0])}
-GEOMETRY_KINDS = ("front", "side", "top", "section")
+GEOMETRY_KINDS = ("front", "side", "top", "section", "path")
 
 
 class BuildError(Exception):
@@ -57,6 +57,7 @@ class PreparedView:
     dim_u: list[float] = field(default_factory=list)
     dim_v: list[float] = field(default_factory=list)
     diameters: list[float] = field(default_factory=list)
+    path_closed: bool = False                         # path drawings: a closed loop
 
     @property
     def frame(self):
@@ -279,8 +280,10 @@ def _view_mask(v: View, gray: np.ndarray, project: Project | None, keep_both_sid
 
 def _sizes_axis(pv: PreparedView, col: int) -> bool:
     """Whether this view's full outline extent along image axis col (0=u, 1=v) is the part's
-    extent. Loft stations vary on purpose, and a revolve profile shows only one side radially."""
-    if pv.mode == "loft":
+    extent. Loft stations vary on purpose, and a revolve profile shows only one side radially.
+    A path is the centre line of a sweep (the profile adds to it), and a sweep profile is a
+    cross-section, so neither gives the part's extent."""
+    if pv.mode in ("loft", "path", "sweep"):
         return False
     if pv.mode == "revolve" and pv.revolve_axis:
         radial_col = 1 if pv.revolve_axis[0] == "h" else 0
@@ -306,6 +309,15 @@ def prepare(project: Project, views: list[View] | None = None) -> list[PreparedV
         gray = cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE)
         if gray is None:
             raise BuildError(f"Could not read image {v.image_path}")
+        if v.kind == "path":
+            from .sweep import SweepError, path_pixels
+            try:
+                ppx, closed = path_pixels(v, gray)
+            except SweepError as ex:
+                raise BuildError(f"{v.name or v.kind}: {ex}") from ex
+            ol = Outline(_orient_px(v, ppx, gray.shape), [])
+            preps.append(PreparedView(v, [ol], gray.shape, station=float(v.station), path_closed=closed))
+            continue
         mask, rev = view_mask(v, gray, project)
         ols = outlines(mask, min_area)
         if not ols:
@@ -415,7 +427,7 @@ def resolve_markers(project: Project, preps_by_id: dict[str, PreparedView], warn
     """Set loft stations from cutting lines drawn on parent views."""
     for pv in preps_by_id.values():
         v = pv.view
-        if v.kind != "section" or not v.parent or not v.marker or pv.mode != "loft":
+        if v.kind != "section" or not v.parent or not v.marker or pv.mode not in ("loft", "sweep"):
             continue
         par = preps_by_id.get(v.parent)
         if par is None:
@@ -430,6 +442,15 @@ def resolve_markers(project: Project, preps_by_id: dict[str, PreparedView], warn
                 continue
             preps_by_id[pview.id] = par
         x1, y1, x2, y2 = v.marker
+        if pv.mode == "sweep":
+            if par.view.kind != "path":
+                warnings.append(f"{pv.label}: a sweep profile's section line goes on its path drawing.")
+                continue
+            from .sweep import PathCurve
+            mid = par.to_mm(np.array([[(x1 + x2) / 2, (y1 + y2) / 2]]))[0]
+            pv.station = PathCurve(par, warnings).station_of(mid)
+            pv.station_from_marker = True
+            continue
         if pv.revolve_axis:
             A, R0, B, A_letter = _around_axis(pv)
             if par.frame[2] != A_letter:
@@ -861,7 +882,18 @@ def _step_body(preps: list[PreparedView], project: Project, warnings: list[str])
     trimmers = []    # (body, pv): straight-through extrusions, which trim it
     axis_groups: dict[str, list[PreparedView]] = {}
     plane_groups: dict[str, list[PreparedView]] = {}
+    paths = [pv for pv in preps if pv.mode == "path"]
+    sweeps: dict[str, list[PreparedView]] = {}
     for pv in preps:
+        if pv.mode == "path":
+            continue
+        if pv.mode == "sweep":
+            par = next((p for p in paths if p.view.id == pv.view.parent), None) or (paths[0] if paths else None)
+            if par is None:
+                raise BuildError(f"{pv.label} is a sweep profile, but this step has no path drawing. "
+                                 "Add one (Kind: path) and draw the line to sweep along.")
+            sweeps.setdefault(par.view.id, []).append(pv)
+            continue
         if pv.mode == "loft":
             if pv.revolve_axis:
                 axis_groups.setdefault(_around_axis(pv)[3], []).append(pv)
@@ -873,6 +905,17 @@ def _step_body(preps: list[PreparedView], project: Project, warnings: list[str])
             trimmers.append((_view_solid(pv, depth), pv))
     for grp in axis_groups.values():
         shaped.append((_axis_loft(grp, preps, project, warnings), None))
+    for p in paths:
+        prof = sweeps.get(p.view.id)
+        if not prof:
+            warnings.append(f"{p.label}: no profile is swept along this path. Add a section, set it to "
+                            "'sweep' and link it to the path with a section line (or keep one path per step).")
+            continue
+        from .sweep import SweepError, sweep_body
+        try:
+            shaped.append((sweep_body(p, prof, project, warnings), None))
+        except SweepError as ex:
+            raise BuildError(str(ex)) from ex
     for grp in plane_groups.values():
         b = _linear_loft(grp, project, warnings)
         if b is not None:
@@ -946,7 +989,7 @@ def _code_version() -> str:
     if _CODE_VERSION is None:
         here = os.path.dirname(os.path.abspath(__file__))
         h = hashlib.sha1()
-        for fn in ("geometry.py", "curves.py", "silhouette.py", "scaling.py", "model.py"):
+        for fn in ("geometry.py", "curves.py", "silhouette.py", "scaling.py", "model.py", "sweep.py"):
             with open(os.path.join(here, fn), "rb") as f:
                 h.update(f.read())
         _CODE_VERSION = h.hexdigest()[:12]
