@@ -101,7 +101,79 @@ async function run(device, tag) {
   await idle();
   check(/Wall thickness/.test(await status()), "wall check: " + (await status()).slice(0, 80));
 
+  // Compared with the drawings, on paper, and as 3D views to share
+  await page.click("#right >> text=Compare with the drawings");
+  await page.waitForSelector("#dlg .match", { timeout: 120000 });
+  await shot("compare");
+  check((await page.locator("#dlg .match.ok").count()) >= 2 && !(await page.locator("#dlg .match.off").count()), "the model matches its drawings: " + (await page.textContent("#dlg .match")));
+  await page.click("#dlg >> text=Close");
+  const sheet = await grab(async () => { await page.click("#right >> text=Drawing sheet"); await page.click("#dlg button[value=ok]"); });
+  await idle();
+  check(sheet.data.subarray(0, 5).toString() === "%PDF-", `drawing sheet: ${sheet.name}, ${sheet.data.length} bytes`);
+  if (shots) fs.copyFileSync(sheet.path, path.join(shots, `${tag}-sheet.pdf`));
+  for (const [t, head] of [["any browser", "<!DOCTYPE"], ["in your room", "PK"], ["Android", "glTF"]]) {
+    const g = await grab(async () => { await page.click("#right >> text=Share the 3D view"); await page.click(`#dlg >> text=${t}`); });
+    await idle();
+    check(g.data.subarray(0, 20).toString("latin1").startsWith(head), `3D view: ${g.name}, ${g.data.length} bytes`);
+  }
+
+  // A stone on top, and lettering on the front
+  if (phone) await page.click("footer >> text=Drawings");
+  await page.click("#left >> text=+ Stone");
+  await page.waitForSelector('#right [data-group="Stone and setting"]');
+  await page.locator('#right [data-group="Stone and setting"] label', { hasText: "Setting" }).locator("select").selectOption("bezel");
+  await page.waitForFunction(() => /bezel stone/.test(document.querySelector("#left").textContent));
+  await page.locator('#right [data-group="Stone and setting"] label', { hasText: "Size across" }).locator("input").fill("3");
+  await page.keyboard.press("Tab");
+  if (phone) await page.click("footer >> text=Drawings");
+  await page.click("#left >> text=Side");
   if (phone) await page.click("footer >> text=Settings");
+  await page.evaluate(() => { document.querySelector('#right [data-group="Depth map"]').open = true; });
+  await page.click("#right >> text=Add lettering");
+  await page.fill('#dlg input[type=text]', "KELL");
+  await page.locator("#dlg label", { hasText: "Height of" }).locator("input").fill("1.5");
+  await page.locator("#dlg label", { hasText: "Style" }).locator("select").selectOption("engraved");
+  await shot("lettering");
+  await page.click("#dlg button[value=ok]");
+  await page.waitForFunction(() => /Lettering placed/.test(document.querySelector("#status").textContent), null, { timeout: 60000 });
+  await page.waitForTimeout(500);
+  await shot("lettered");
+  await page.click("#build");
+  await page.waitForFunction(() => /ct/.test(document.querySelector("#modelinfo").textContent), null, { timeout: 180000 });
+  await idle();
+  await shot("stone");
+  check(/3 ?mm/.test(await page.textContent("#modelinfo")), "stone and lettering built: " + (await page.locator("#modelinfo .size").allTextContents()).join("; "));
+  const notes = (await page.locator("#modelinfo .issue").allTextContents()).join("; ");
+  check(!/skipped/.test(notes), "nothing was left out of it: " + notes);
+  if (phone && !(await page.isVisible("#right"))) await page.click("footer >> text=Settings");
+  const facets = await grab(async () => { await page.click('#right >> text="STEP"'); await page.click("#dlg >> text=With the depth maps"); });
+  await idle();
+  check(facets.data.length > 1e5 && facets.data.subarray(0, 12).toString() === "ISO-10303-21", `STEP with the lettering: ${facets.data.length} bytes`);
+
+  // Touch-ups and straightening, then undone again
+  if (phone) await page.click("footer >> text=Drawings");
+  await page.click("#left >> text=Front");
+  await page.waitForFunction(() => window.__drawing.read?.shapes.length && !document.body.dataset.sheet, null, { timeout: 60000 });
+  await page.click("#tools >> text=Erase");
+  await page.mouse.move(box.x + box.width * 0.45, box.y + box.height * 0.5);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.55, box.y + box.height * 0.52, { steps: 5 });
+  await page.mouse.up();
+  await page.waitForSelector("#bar >> text=Clear touch-ups (1)");
+  await shot("erase");
+  await page.click("#bar >> text=Clear touch-ups");
+  await page.waitForFunction(() => window.__drawing.view.touch.length === 0);
+  await page.click("#tools >> text=Straighten");
+  await page.waitForFunction(() => window.__drawing.corners?.length === 4, null, { timeout: 60000 });
+  await shot("straighten");
+  const was = await page.evaluate(() => window.__drawing.view.image_path);
+  await page.click('#bar >> text="Straighten"');
+  await page.waitForFunction((w) => window.__drawing.view.image_path !== w, was, { timeout: 60000 });
+  await page.click("#undo");
+  await page.waitForFunction((w) => window.__drawing.view.image_path === w, was);
+  check(true, "erasing and straightening a drawing work and can be undone");
+
+  if (phone && (await page.isVisible("#right"))) await page.click("footer >> text=Settings");
   await page.click("#menu");
   const saved = await grab(() => page.click("#dlg >> text=Save project"));
   check(saved.name === "ring.sketchcad" && saved.data.length > 1e5, `project saved as one file, ${saved.data.length} bytes`);

@@ -25,7 +25,8 @@ ROOT = os.path.dirname(HERE)
 DIST = os.path.join(HERE, "dist")
 CACHE = os.path.join(HERE, ".cache")
 PYODIDE_FILES = ("pyodide.mjs", "pyodide.asm.mjs", "pyodide.asm.wasm", "python_stdlib.zip", "pyodide-lock.json")
-SKIP = ("app.py", "print_ui.py", "petrel_qt.py", "__main__.py", "cli.py")     # the desktop interface
+SKIP = ("app.py", "print_ui.py", "petrel_qt.py", "__main__.py", "cli.py", "output_ui.py",
+        "straighten_ui.py", "assist.py")     # the desktop interface
 
 
 def fetch(url: str, algo: str, digest: bytes) -> bytes:

@@ -8,6 +8,7 @@ let py, bridge;
 const FILES = {
   addView: (a, d) => json(bridge.add_view.callKwargs(a.name, d, { step: a.step || "", kind: a.kind || "" })),
   addRelief: (a, d) => json(bridge.add_relief(a.view, a.name, d)),
+  addLettering: (a, d) => json(bridge.add_lettering(a.view, py.toPy(a), d)),
   open: (a, d) => json(bridge.open_file(a.name, d)),
 };
 
@@ -83,12 +84,18 @@ const SPECIAL = {
     const [p, n] = [pair.get(0), pair.get(1)];
     mesh = { positions: p.toJs().slice(), normals: n.toJs().slice() };
     p.destroy(); n.destroy(); pair.destroy();
+    const gems = bridge.stones_mesh();
+    if (gems) {
+      const parts = [0, 1, 2].map((i) => gems.get(i));
+      r.gems = parts.map((x) => { const a = x.toJs().slice(); x.destroy(); return a; });
+      gems.destroy();
+    }
     r.positions = mesh.positions.slice();
     r.normals = mesh.normals.slice();
     return r;
   },
   export(a) {
-    const r = json(bridge.export(a.format, a.name));
+    const r = json(bridge.export(a.format, a.name, a.metal || "18k yellow gold", a.paper || "A4"));
     r.bytes = takeFile(r.path);
     return r;
   },

@@ -274,3 +274,26 @@ def test_lettering_round_a_band_and_cut_through(tmp_path):
     assert vols["cut through"] == pytest.approx(20 * vols["engraved"], rel=0.15)     # 10 mm deep instead of 0.5
     r = relief.lettering(png, "I", 80, 8.0, 0.5, "engraved", 0.1, (0, 0), "Y", True, True)
     assert (r.mapping, r.wrap_axis, r.rotation, r.from_back) == ("wrap", "Y", 90.0, True)
+
+
+def test_hairline_cracks_are_closed_and_real_holes_are_not():
+    from sketchcad.relief import ReliefError, to_manifold
+    n = 120                                   # a finely divided cube, so one triangle is a tiny opening
+    import manifold3d as m3
+    m = m3.Manifold.cube([10, 10, 10]).refine_to_length(10 / n).to_mesh()
+    v, f = np.asarray(m.vert_properties, float)[:, :3], np.asarray(m.tri_verts, np.int64)
+    assert to_manifold(v, np.delete(f, 100, 0)).volume() == pytest.approx(1000, rel=1e-4)
+    with pytest.raises(ReliefError):
+        to_manifold(v, f[v[f][:, :, 2].min(1) < 10 - 1e-6])      # no lid
+
+
+@pytest.mark.parametrize("size", [2.0, 3.0, 4.0])
+def test_bezel_on_the_example_ring_prints_closed(tmp_path, size):
+    import subprocess
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    subprocess.check_call([sys.executable, os.path.join(here, "examples", "make_ring_example.py"), str(tmp_path)])
+    p = Project.load(str(tmp_path / "ring.sketchcad.json"))
+    p.steps.append(Step("Stone", stone=Stone(setting="bezel", length=size)))
+    res = build_report(p)
+    from sketchcad.printprep import print_mesh
+    assert print_mesh(res.shape, None, 0.01).closed

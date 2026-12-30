@@ -111,3 +111,8 @@ dialog .list button { display: block; width: 100%; text-align: left; margin-bott
   aside { position: fixed; z-index: 5; left: 0; right: 0; bottom: calc(53px + env(safe-area-inset-bottom)); max-height: 56dvh; border: 0; border-top: 2px solid var(--cockpit); display: none; }
   body[data-sheet=left] #left, body[data-sheet=right] #right { display: block; }
 }
+
+.sample { background: #000; overflow-x: auto; min-height: 56px; margin: 6px 0; } .sample canvas { height: 56px; display: block; }
+.compare { max-height: 62dvh; overflow: auto; -webkit-overflow-scrolling: touch; } .compare img { width: 100%; background: #fff; }
+a.ar { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 0 12px; margin: 8px 0; color: var(--bone-hi); text-decoration: none; border: 1px solid var(--cockpit); border-radius: 3px; }
+a.ar img { width: 32px; height: 32px; }

@@ -134,12 +134,13 @@ def close_ink(view: View, ink: np.ndarray, reading: Reading | None = None) -> np
 
 def fill_ink(view: View, ink: np.ndarray, full_shape, reading: Reading | None = None) -> np.ndarray:
     """Close gaps and fill an ink mask; returns the filled mask at full resolution."""
+    reading = reading if reading is not None else Reading()
     ink = close_ink(view, ink, reading)
     f = ink.shape[1] / full_shape[1]
     flips = cleanup.flip_points(view.touch, f)
     m = fill_even_odd(ink, holes=view.holes, centred=view.cleanup != "off", flips=flips)
     if view.cleanup != "off":
-        m, dropped = cleanup.drop_small(m, flips)
+        m, dropped = cleanup.drop_small(m, flips, bridges=reading.bridges)
         if reading is not None:
             reading.ignored = dropped
             # only joins that shape the outline are worth reporting, not those inside handwriting

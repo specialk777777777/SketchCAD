@@ -41,6 +41,11 @@ drawings in one `.sketchcad` file; on the iPad it is ☰ ▸ *Save project*. Eit
 - **Dimension**: drag between two points, or tap a drawn line or circle. Sizes can be typed as
   `12.5`, `2 cm` or `3/8 in`.
 - **Move**: drag the amber squares to adjust any marker.
+- **Straighten**, **Erase**, **Draw line** and **Fill / hole** tidy up a messy photo without changing it.
+- **+ Stone** adds a gem with its setting; **Add lettering…** (under Depth map) puts text on a drawing in
+  any of the device's fonts.
+- After a build: compare the model with your drawings, make a drawing sheet with sizes, or share the 3D
+  view. The iPhone and iPad kind (USDZ) can also show the piece in your room through the camera.
 - The project is saved on the device as you work. iOS can clear a site's storage if you don't open it
   for a long time, so keep what matters with ☰ ▸ *Save project*.
 - Very large models can run out of memory on a phone. The page then reloads with your project as it

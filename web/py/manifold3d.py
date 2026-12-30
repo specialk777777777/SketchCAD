@@ -178,6 +178,10 @@ class Manifold(_Held):
     def simplify(self, tolerance: float = 0.0) -> "Manifold":
         return Manifold._of(self._o.simplify(float(tolerance)))
 
+    def split_by_plane(self, normal, origin_offset: float) -> tuple["Manifold", "Manifold"]:
+        a, b = self._o.splitByPlane(to_js([float(x) for x in normal]), float(origin_offset))
+        return Manifold._of(a), Manifold._of(b)
+
     def slice(self, height: float = 0.0) -> "CrossSection":
         return CrossSection._of(self._o.slice(float(height)))
 

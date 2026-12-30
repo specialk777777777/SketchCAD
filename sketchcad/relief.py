@@ -95,13 +95,54 @@ from .meshutil import weld  # noqa: E402  (kept here for older imports)
 
 def to_manifold(v: np.ndarray, f: np.ndarray):
     import manifold3d as m3
-    mesh = m3.Mesh(np.ascontiguousarray(v, np.float32), np.ascontiguousarray(f, np.uint32))
-    man = m3.Manifold(mesh)
-    if man.status() != m3.Error.NoError:
-        man = m3.Manifold(mesh.merge())
-    if man.status() != m3.Error.NoError:
-        raise ReliefError(f"The model mesh is not closed ({man.status()}); cannot merge the relief.")
+
+    def attempt(f, merge=False):
+        mesh = m3.Mesh(np.ascontiguousarray(v, np.float32), np.ascontiguousarray(f, np.uint32))
+        try:
+            man = m3.Manifold(mesh.merge() if merge else mesh)
+        except getattr(m3, "ManifoldError", ()) as ex:       # version 4 raises where 3 set a status
+            return None, str(ex)
+        ok = man.status() == m3.Error.NoError
+        return (man, "") if ok else (None, str(man.status()))
+    man, why = attempt(f)
+    if man is None:
+        man, why = attempt(f, merge=True)
+    if man is None:
+        man, _ = attempt(fill_cracks(v, f))
+    if man is None:
+        raise ReliefError(f"The model mesh is not closed ({why}); cannot merge the relief.")
     return man
+
+
+def fill_cracks(v: np.ndarray, f: np.ndarray) -> np.ndarray:
+    """Close hairline openings in a mesh: where three surfaces meet, the CAD kernel's triangles now
+    and then miss each other by a few microns. Only tiny loops are filled; a real hole stays open."""
+    e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]).astype(np.int64)
+    n = int(f.max()) + 1
+    one_sided = ~np.isin(e[:, 0] * n + e[:, 1], e[:, 1] * n + e[:, 0])
+    nxt: dict[int, list[int]] = {}
+    for a, b in e[one_sided].tolist():
+        nxt.setdefault(b, []).append(a)       # the filling triangles run along the edge the other way
+    size, new = float(np.linalg.norm(np.ptp(v, axis=0))), []
+    while nxt:
+        start = next(iter(nxt))
+        loop, at = [start], start
+        while at in nxt and len(loop) < 40:
+            to = nxt[at].pop()
+            if not nxt[at]:
+                del nxt[at]
+            if to in loop:                    # closed (perhaps after a tail, which then stays open)
+                loop = loop[loop.index(to):]
+                p = v[loop]
+                if len(loop) >= 3 and np.linalg.norm(np.ptp(p, axis=0)) < 0.01 * size:
+                    # Fan from the corner that gives the shortest cuts across the loop
+                    k = min(range(len(loop)), key=lambda i: float(np.linalg.norm(p - p[i], axis=1).sum()))
+                    loop = loop[k:] + loop[:k]
+                    new += [(loop[0], loop[i], loop[i + 1]) for i in range(1, len(loop) - 1)]
+                break
+            loop.append(to)
+            at = to
+    return np.concatenate([f, np.array(new, f.dtype)]) if new else f
 
 
 def from_manifold(man):

@@ -34,6 +34,24 @@ void main() {
   gl_FragColor = vec4(c, 1.0);
 }`;
 
+const GEM_VERT = `
+attribute vec3 tint;
+varying vec3 vN, vC;
+void main() { vN = normalize(normalMatrix * normal); vC = tint;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`;
+const GEM_FRAG = `
+uniform vec3 up, key;
+uniform float keyS, gloss, expo;
+varying vec3 vN, vC;
+void main() {
+  vec3 n = normalize(vN);
+  if (!gl_FrontFacing) n = -n;
+  vec3 r = reflect(vec3(0.0, 0.0, -1.0), n);
+  float f = pow(1.0 - abs(n.z), 3.0), s = 0.5 + 0.5 * sin(r.x * 9.0 + r.y * 11.0 + n.z * 7.0);
+  vec3 c = vC * (0.25 + 0.6 * s * s + 0.4 * (0.5 + 0.5 * dot(r, up))) + vec3(keyS * pow(max(dot(r, key), 0.0), gloss) + 0.5 * f);
+  gl_FragColor = vec4(min(c * expo, vec3(1.0)), 1.0);
+}`;
+
 const MODES = ["metal", "zebra", "clay"];
 const VIEWS = { front: [0, -1, 0], side: [1, 0, 0], top: [0, -0.0001, 1], "3/4": [0.8, -1, 0.65] };
 
@@ -52,6 +70,7 @@ export class Viewer {
     for (const k of ["up", "key", "rim", "colour"]) this.uniforms[k] = { value: new THREE.Vector3() };
     for (const k of ["keyS", "gloss", "rimS", "envS", "amb", "expo", "mode", "stripes"]) this.uniforms[k] = { value: 0 };
     this.material = new THREE.ShaderMaterial({ uniforms: this.uniforms, vertexShader: VERT, fragmentShader: FRAG, side: THREE.DoubleSide });
+    this.gemMaterial = new THREE.ShaderMaterial({ uniforms: this.uniforms, vertexShader: GEM_VERT, fragmentShader: GEM_FRAG, side: THREE.DoubleSide });
     this.guides = new THREE.Group();
     this.scene.add(this.guides);
     new ResizeObserver(() => this.resize()).observe(host);
@@ -74,7 +93,7 @@ export class Viewer {
     this.draw();
   }
 
-  show(positions, normals) {
+  show(positions, normals, gems) {
     const first = !this.mesh;
     this.clear();
     const g = new THREE.BufferGeometry();
@@ -85,6 +104,12 @@ export class Viewer {
     g.computeBoundingSphere();
     this.mesh = new THREE.Mesh(g, this.material);
     this.scene.add(this.mesh);
+    if (gems) {
+      const s = new THREE.BufferGeometry();
+      ["position", "normal", "tint"].forEach((k, i) => s.setAttribute(k, new THREE.BufferAttribute(gems[i], 3)));
+      this.gems = new THREE.Mesh(s, this.gemMaterial);
+      this.scene.add(this.gems);
+    }
     const r = g.boundingSphere.radius, z = g.boundingBox.min.z;
     const step = 10 ** Math.floor(Math.log10(Math.max(r, 1e-3)));
     const n = Math.ceil((r * 1.6) / step) * 2;
@@ -97,6 +122,7 @@ export class Viewer {
   }
 
   clear() {
+    if (this.gems) { this.scene.remove(this.gems); this.gems.geometry.dispose(); this.gems = null; }
     if (!this.mesh) return;
     this.scene.remove(this.mesh);
     this.mesh.geometry.dispose();

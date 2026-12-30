@@ -23,6 +23,12 @@ try {
   took("exported");
   await send("printCheck");
   took("walls checked");
+  const stone = await send("add_stone");
+  await send("patch", ["stone", stone.id, { setting: "bezel", length: 3 }]);
+  const set = await send("build", {});
+  if (!set.ok || !set.stones || !set.gems) throw new Error("the stone didn't build");
+  for (const format of ["pdf", "html", "usdz", "3mf"]) await send("export", { format, name: "ring" });
+  took("stone set, drawing sheet and shared views written");
   ok = Math.abs(m.size[0] - 21) < 0.2 && Math.abs(m.size[1] - 4) < 0.1;
 } catch (e) {
   log.push("error: " + (e.message || e));

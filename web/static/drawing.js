@@ -1,7 +1,8 @@
 // The drawing view: the sketch with its outline and markers, drawn and dragged by finger,
 // Apple Pencil or mouse. Two fingers always pan and zoom, whatever the tool.
-const COL = { dim: "#7fc4c2", sel: "#f2a93b", axis: "#e4573a", origin: "#5fd0a2", crop: "#f5c542", link: "#b78cff", scale: "#f7c26a", guide: "#4fe6a8", fit: "#4fa6a8", shape: "#ff8c00" };
+const COL = { dim: "#7fc4c2", sel: "#f2a93b", axis: "#e4573a", origin: "#5fd0a2", crop: "#f5c542", link: "#b78cff", scale: "#f7c26a", guide: "#4fe6a8", fit: "#4fa6a8", shape: "#ff8c00", bridge: "#b78cff" };
 const LINE = ["dimension", "diameter", "radius", "axis", "section_line", "angle", "scale_line"];
+const BRUSH = ["erase", "draw_line"];
 const CIRCLE = ["detail_circle", "boundary"];
 
 export class Drawing {
@@ -12,6 +13,7 @@ export class Drawing {
     this.t = { s: 1, x: 0, y: 0 };
     this.tool = "pan";
     this.snapTo = { lines: true, grid: false };
+    this.brush = 12;              // Erase: radius on the screen, so zooming in makes it finer
     this.show = { outline: true, fitted: false, grid: true };
     this.reliefImages = new Map();
     this.ptrs = new Map();
@@ -214,12 +216,21 @@ export class Drawing {
     } else if (this.tool === "relief") {
       const r = this.relief;
       this.drag = r && !r.applied ? { relief: r, dx: r.x - q.x, dy: r.y - q.y } : { pan: p };
+    } else if (this.tool === "straighten") {
+      const c = this.corners || [], ds = c.map(([x, y]) => Math.hypot(x - q.x, y - q.y)), i = ds.indexOf(Math.min(...ds));
+      this.drag = ds[i] < (touch ? 44 : 16) / this.t.s ? { corner: i, dx: c[i][0] - q.x, dy: c[i][1] - q.y, b: { x: c[i][0], y: c[i][1] } } : { pan: p };
+    } else if (this.tool === "fill") {
+      this.drag = { pan: p, tap: q };
+    } else if (BRUSH.includes(this.tool)) {
+      this.drag = { stroke: [q.x, q.y], b: q, r: this.radius() };
     } else {
       const a = this.snap(q, touch);
       this.drag = { a, b: a, raw: q, touch };
     }
     this.draw();
   }
+
+  radius() { return this.tool === "erase" ? this.brush / this.t.s : Math.max(0.75, (this.read?.pen || 2) / 2); }
 
   span() {
     const [a, b] = [...this.ptrs.values()];
@@ -249,6 +260,13 @@ export class Drawing {
     } else if (D.relief) {
       D.relief.x = q.x + D.dx; D.relief.y = q.y + D.dy;
       this.reliefMoved = true;
+    } else if (D.corner != null) {
+      this.corners[D.corner] = [q.x + D.dx, q.y + D.dy];
+      D.b = { x: q.x + D.dx, y: q.y + D.dy };
+    } else if (D.stroke) {
+      const k = D.stroke, n = k.length;
+      if (Math.hypot(k[n - 2] - q.x, k[n - 1] - q.y) * this.t.s > 2) k.push(q.x, q.y);
+      D.b = q;
     } else if (D.handle) {
       // Snap against everything but the point being dragged itself.
       const s = this.snap(q, D.touch), own = Math.hypot(s.x - D.handle[0], s.y - D.handle[1]) < 1e-6;
@@ -274,7 +292,9 @@ export class Drawing {
     if (!D || cancelled) return this.draw();
     if (D.relief) { if (this.reliefMoved) this.on.reliefMoved(D.relief); this.reliefMoved = false; }
     else if (D.handle) { if (D.fields) this.on.edited(D.fields); }
-    else if (D.pan) { if (D.tap) this.tapped(D.tap); }
+    else if (D.corner != null) ;
+    else if (D.stroke) this.on.drawn("touch", [this.tool === "erase" ? "erase" : "draw", +D.r.toFixed(2), D.stroke.map((x) => +x.toFixed(1))]);
+    else if (D.pan) { if (D.tap) this.tool === "fill" ? this.on.drawn("touch", ["flip", 0, [+D.tap.x.toFixed(1), +D.tap.y.toFixed(1)]]) : this.tapped(D.tap); }
     else this.finish(D);
     this.draw();
   }
@@ -334,6 +354,7 @@ export class Drawing {
     g.transform(t.s, 0, 0, t.s, t.x, t.y);
     g.imageSmoothingEnabled = t.s < 3;
     g.drawImage(this.img, 0, 0);
+    this.drawTouch();
     if (this.show.grid) this.drawGrid(t);
     for (const h of this.aid?.ghosts || []) if (h.image) g.drawImage(h.image, h.x, h.y, h.image.width * h.scale, h.image.height * h.scale);
     const path = (poly, close = true) => { g.beginPath(); poly.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y))); if (close) g.closePath(); };
@@ -345,6 +366,9 @@ export class Drawing {
       g.strokeStyle = COL.shape; g.lineWidth = 1.5 * px; g.stroke();
       if (this.show.fitted || v.kind === "path")
         for (const poly of this.read.fitted) { path(poly, this.read.closed); g.strokeStyle = COL.fit; g.lineWidth = 2.5 * px; g.stroke(); }
+    }
+    if (this.show.outline) for (const b of this.read?.bridges || []) {
+      path(b, false); g.strokeStyle = COL.bridge; g.lineWidth = 3 * px; g.setLineDash([4 * px, 4 * px]); g.stroke(); g.setLineDash([]);
     }
     for (const r of v.reliefs) this.drawRelief(r);
     const line = (x1, y1, x2, y2, col, w = 2, dash = []) => {
@@ -384,6 +408,10 @@ export class Drawing {
     }
     v.dimensions.forEach((k, i) => this.drawDim(k, i === this.selected ? COL.sel : COL.dim, line, ring, label, px));
     if (this.tool === "origin") for (const [x, y] of this.read?.origins || []) ring(x, y, 9 * px, COL.origin, 1.5, [3, 3]);
+    if (this.tool === "straighten" && this.corners) {
+      path(this.corners); g.strokeStyle = COL.sel; g.lineWidth = 2 * px; g.stroke();
+      for (const [x, y] of this.corners) { g.fillStyle = "rgba(242,169,59,.5)"; g.beginPath(); g.arc(x, y, 14 * px, 0, 7); g.fill(); g.stroke(); }
+    }
     if (this.tool === "pan") for (const [x, y] of this.handles()) {
       g.fillStyle = COL.sel; g.strokeStyle = "#f3efe5"; g.lineWidth = px;
       g.beginPath(); g.rect(x - 4 * px, y - 4 * px, 8 * px, 8 * px); g.fill(); g.stroke();
@@ -397,6 +425,22 @@ export class Drawing {
       else if (CIRCLE.includes(this.tool)) ring(a.x, a.y, Math.hypot(a.x - b.x, a.y - b.y), COL.link);
       else if (this.pend) line(this.pend.a.x, this.pend.a.y, b.x, b.y, COL.sel);
       else if (LINE.includes(this.tool)) line(a.x, a.y, b.x, b.y, COL.sel);
+    }
+    g.restore();
+  }
+
+  // Erase and Draw line strokes as they look on the paper; the photo itself is never changed
+  drawTouch() {
+    const { g } = this, D = this.drag, all = [...(this.view.touch || [])];
+    if (D?.stroke) all.push([this.tool === "erase" ? "erase" : "draw", D.r, D.stroke]);
+    g.save();
+    g.lineCap = g.lineJoin = "round";
+    for (const [kind, r, xy] of all) {
+      if (kind === "flip") continue;
+      g.strokeStyle = kind === "erase" ? "#f4f1ea" : "#191920"; g.lineWidth = 2 * r;
+      g.beginPath(); g.moveTo(xy[0], xy[1]); g.lineTo(xy[0] + 0.01, xy[1]);
+      for (let i = 2; i < xy.length; i += 2) g.lineTo(xy[i], xy[i + 1]);
+      g.stroke();
     }
     g.restore();
   }

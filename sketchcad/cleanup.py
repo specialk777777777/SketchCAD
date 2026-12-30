@@ -689,8 +689,9 @@ def fill_regions(ink: np.ndarray, holes: bool, depth: dict[int, int], paper_lbl:
     return np.where(solid[owner] > 0, 255, 0).astype(np.uint8)
 
 
-def drop_small(mask: np.ndarray, keep: list[tuple[int, int]], frac: float = 0.006) -> tuple[np.ndarray, int]:
-    """Leave out solid bits far smaller than the drawing (loops in handwriting)."""
+def drop_small(mask: np.ndarray, keep: list[tuple[int, int]], frac: float = 0.006, bridges=()) -> tuple[np.ndarray, int]:
+    """Leave out solid bits far smaller than the drawing (loops in handwriting). A small shape that
+    only closed because breaks in it were joined (bridges) is a written word, up to a larger size."""
     n, lab, st, _ = cv2.connectedComponentsWithStats((mask > 0).astype(np.uint8), connectivity=4)
     if n < 3:
         return mask, 0
@@ -698,6 +699,10 @@ def drop_small(mask: np.ndarray, keep: list[tuple[int, int]], frac: float = 0.00
     ok = a >= frac * a[1:].max()
     ok[0] = False
     h, w = mask.shape
+    for b in bridges:
+        x, y = np.round(np.asarray(b)[len(b) // 2]).astype(int)
+        for i in set(lab[max(0, y - 3):y + 4, max(0, x - 3):x + 4].ravel().tolist()) - {0}:
+            ok[i] &= a[i] >= 0.03 * a[1:].max()
     for x, y in keep:
         if 0 <= x < w and 0 <= y < h:
             ok[lab[y, x]] = lab[y, x] > 0

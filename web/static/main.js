@@ -22,6 +22,7 @@ const TOOLS = [
   ["pan", "Move"], ["dimension", "Dimension"], ["diameter", "Ø"], ["radius", "R"], ["angle", "Angle"],
   ["origin", "Origin"], ["scale_line", "Scale line"], ["crop", "Crop"], ["axis", "Axis"], ["section_line", "Section line"],
   ["detail_circle", "Detail"], ["boundary", "Detail boundary"], ["relief", "Depth map"],
+  ["erase", "Erase"], ["draw_line", "Draw line"], ["fill", "Fill / hole"], ["straighten", "Straighten"],
 ];
 const HINT = {
   pan: "Drag to move, pinch to zoom. Drag an amber square to adjust a marker.",
@@ -34,6 +35,10 @@ const HINT = {
   section_line: "Drag where the section is cut (around a ring: from the centre outward).",
   detail_circle: "Drag from the centre outward around the enlarged area.",
   boundary: "Drag the same circle on this detail drawing.",
+  erase: "Rub out stray lines, notes or smudges. The photo itself isn't changed.",
+  draw_line: "Draw over a gap or a faint line to join it.",
+  fill: "Tap inside an area to switch it between solid and empty.",
+  straighten: "Drag the corners onto the corners of the paper, then press Straighten.",
   relief: "Drag the depth map; pinch to resize it. Then press Apply in Settings.",
 };
 
@@ -168,6 +173,7 @@ function readOutline() {
     draw.read = r;
     draw.draw();
     await readAid(id);
+    if (id !== cur || !view()) return;       // another drawing or project was opened meanwhile
     if (draw.tool === "pan" && r.message) say(`${label(view())}: ${r.message}.`.replace("..", "."));
     renderBar();
   }, 120);
@@ -190,6 +196,11 @@ async function readAid(id) {
 // ------------------------------------------------------------------ drawing on the sketch
 async function onDrawn(tool, data) {
   const v = view();
+  if (tool === "touch") {                    // a second tap near a Fill mark takes it back
+    const near = data[0] === "flip" ? v.touch.filter((t) => t[0] === "flip" && Math.hypot(t[2][0] - data[2][0], t[2][1] - data[2][1]) * draw.t.s < 20) : [];
+    v.touch = near.length ? v.touch.filter((t) => !near.includes(t)) : [...v.touch, data];
+    return change("view", v.id, { touch: v.touch });
+  }
   if (["dimension", "diameter", "radius", "angle"].includes(tool)) {
     let d;
     if (tool === "angle") d = { ...data, orient: "ang" };
@@ -285,6 +296,24 @@ async function editDim(d) {
 }
 
 // ------------------------------------------------------------------ panels
+async function startStraighten() {
+  const id = cur;
+  draw.corners = null;
+  setTool("straighten");
+  const r = await ask("find_sheet", [id]);
+  if (id !== cur || draw.tool !== "straighten") return;
+  draw.corners = r.corners;
+  draw.fit();
+  say(r.found ? "The paper's corners were found. Drag any that are off, then press Straighten." : HINT.straighten);
+  renderBar();
+}
+async function doStraighten(ratio) {
+  const c = draw.corners;
+  setTool("pan");
+  say("Straightening…");
+  await take(await ask("straighten", [cur, c, ratio]));
+  readOutline();
+}
 function setTool(t) {
   draw.relief = view()?.reliefs.find((r) => r.id === curRelief);
   draw.setTool(t);
@@ -331,7 +360,7 @@ function renderLeft() {
   const kids = [];
   st.steps.forEach((s, i) => {
     const box = el("div", { className: "step" });
-    box.append(btn(`${i + 1}. ${s.name} (${s.op})${s.enabled ? "" : ", off"}`, () => { curStep = s.id; renderLeft(); renderRight(); }, curStep === s.id ? "sel" : ""));
+    box.append(btn(`${i + 1}. ${s.name} (${s.stone ? s.stone.setting + " stone" : s.op})${s.enabled ? "" : ", off"}`, () => { curStep = s.id; tab("drawing"); renderLeft(); }, curStep === s.id ? "sel" : ""));
     const inStep = st.views.filter((v) => v._step === s.id), ids = new Set(inStep.map((v) => v.id));
     const add = (v, child) => {
       const b = el("button", { className: "view" + (v.id === cur ? " sel" : "") + (child ? " child" : ""), onclick: () => select(v.id) },
@@ -346,6 +375,13 @@ function renderLeft() {
   $("left").replaceChildren(el("h2", { textContent: "Steps and drawings" }), ...kids,
     el("div", { className: "row" }, btn("+ Drawings", () => addDrawings()), btn("+ Step", async () => {
       const r = await ask("add_step"); curStep = r.id; await take(r.state);
+    }), btn("+ Stone", async () => {
+      const r = await ask("add_stone"); curStep = r.id; await take(r.state);
+      tab("drawing");
+      document.body.dataset.sheet = "right";
+      const g = document.querySelector('#right [data-group="Stone and setting"]');
+      if (g) { g.open = true; g.scrollIntoView(); }
+      say("Stone added as a step. Set it up in Settings, then Build.");
     })),
     el("div", { className: "row" }, btn("▲", async () => take(await ask("move_step", [curStep, -1]))), btn("▼", async () => take(await ask("move_step", [curStep, 1]))),
       btn("Delete step", removeStep)),
@@ -360,6 +396,7 @@ async function removeStep() {
 const openGroups = new Set(JSON.parse(localStorage.groups || '["Drawing","Dimensions","Scale and line up","Step","Depth map","Export"]'));
 function group(title, ...kids) {
   const d = el("details", { className: "group", open: openGroups.has(title) }, el("summary", { textContent: title }), el("div", {}, ...kids));
+  d.dataset.group = title;
   d.ontoggle = () => { d.open ? openGroups.add(title) : openGroups.delete(title); localStorage.groups = JSON.stringify([...openGroups]); };
   return d;
 }
@@ -375,10 +412,11 @@ function field(f, obj, set) {
   const v = obj[f.key], send1 = (x) => set({ [f.key]: x });
   let input;
   const number = (value, cb) => {
-    const i = el("input", { type: "number", inputMode: f.min >= 0 ? "decimal" : "text", step: f.type === "int" ? 1 : "any", value: +(+value).toFixed(5) });
+    const i = el("input", { type: "number", inputMode: f.min >= 0 ? "decimal" : "text", step: f.type === "int" ? 1 : "any", value: value == null ? "" : +(+value).toFixed(5) });
     if (f.min != null) i.min = f.min;
     if (f.max != null) i.max = f.max;
     i.onchange = () => {
+      if (f.empty && i.value.trim() === "") return cb(null);
       let x = parseFloat(i.value);
       if (Number.isNaN(x)) { i.value = value; return; }
       x = Math.min(f.max ?? Infinity, Math.max(f.min ?? -Infinity, x));
@@ -431,7 +469,11 @@ function drawingPanel() {
       v.parent ? btn("Unlink", () => set({ parent: null, marker: null })) : null,
       btn("Remove drawing", async () => { await take(await ask("remove_view", [v.id])); readOutline(); })));
   }
-  out.push(el("h2", { textContent: "This step" }), ...fields(schema.step, step(), (f) => change("step", curStep, f)));
+  const s = step();
+  out.push(el("h2", { textContent: "This step" }));
+  if (s.stone) out.push(...fields(schema.stone, s.stone, (f) => change("stone", s.id, f)),
+    el("p", { className: "note", textContent: `About ${s._carats} ct. Turn about Y sets its place around the ring (0 = 12 o'clock), Repeat makes more of the same.` }));
+  out.push(...fields(schema.step, s, (f) => change("step", curStep, f)));
   out.push(el("h2", { textContent: "Whole model" }), ...fields(schema.workspace, st.workspace, (f) => change("workspace", "", f)),
     ...fields(schema.settings, st.settings, (f) => change("settings", "", f)));
   return out;
@@ -464,12 +506,67 @@ function depthPanel(v) {
     await take(a.state);
     setTool("relief");
   });
-  if (!r) return group("Depth map", el("p", { className: "note", textContent: "A grey image where white is high: filigree, engraving or texture laid onto this view." }), add);
+  const letters = btn("Add lettering…", () => addLettering(v));
+  if (!r) return group("Depth map", el("p", { className: "note", textContent: "A grey image where white is high: filigree, engraving or texture laid onto this view." }), el("div", { className: "row" }, add, letters));
   return group("Depth map",
     v.reliefs.length > 1 ? el("select", { onchange: (e) => { curRelief = e.target.value; render(); } }, ...v.reliefs.map((x) => new Option(x.name, x.id, false, x === r))) : null,
     btn(r.applied ? "Move again" : "Apply", async () => { await change("relief", id, { applied: !r.applied }); setTool(r.applied ? "relief" : "pan"); }, r.applied ? "" : "primary"),
     ...schema.relief.flatMap((g) => g.fields).filter((f) => shown(f.when, r)).map((f) => field(f, r, (x) => change("relief", id, x))),
-    el("div", { className: "row" }, add, btn("Remove", async () => take(await ask("remove_relief", [id])))));
+    el("div", { className: "row" }, add, letters, btn("Remove", async () => take(await ask("remove_relief", [id])))));
+}
+
+// ---- a line of text as a depth map, drawn in one of the device's own fonts
+const FONTS = ["Georgia", "Times New Roman", "Palatino", "Baskerville", "Didot", "Helvetica Neue", "Arial", "Futura", "Gill Sans", "Optima", "Copperplate",
+  "Snell Roundhand", "Zapfino", "Savoye LET", "Bradley Hand", "Noteworthy", "Courier New", "serif", "sans-serif", "cursive"];
+function hasFont(f) {
+  if (/^(serif|sans-serif|cursive)$/.test(f)) return true;
+  const g = el("canvas").getContext("2d"), w = (s) => { g.font = `72px ${s}`; return g.measureText("mmRgil&7").width; };
+  return ["serif", "sans-serif", "monospace"].some((b) => w(`"${f}", ${b}`) !== w(b));
+}
+function textPicture(text, font, cap) {      // {canvas, cap}: white on black, capitals about `cap` px high
+  const c = el("canvas"), g = c.getContext("2d"), set = (px) => (g.font = `${font.style} ${px}px "${font.name}", ${font.name}`);
+  set(400);
+  const px = (400 * cap) / (g.measureText("H").actualBoundingBoxAscent || 280);
+  const lay = (size) => {
+    set(size);
+    if (!font.spacing) { const m = g.measureText(text); return { m, at: null, l: m.actualBoundingBoxLeft, r: m.actualBoundingBoxRight, a: m.actualBoundingBoxAscent, d: m.actualBoundingBoxDescent }; }
+    let x = 0;
+    const at = [...text].map((ch) => { const o = [ch, x]; x += g.measureText(ch).width * (1 + font.spacing / 100); return o; }), m = g.measureText(text);
+    return { at, l: m.actualBoundingBoxLeft, r: x + size * 0.3, a: m.actualBoundingBoxAscent, d: m.actualBoundingBoxDescent };
+  };
+  let L = lay(px);
+  const k = Math.min(1, 8000 / (L.l + L.r));  // a very long line: fewer pixels per letter
+  if (k < 1) L = lay(px * k);
+  c.width = Math.ceil(L.l + L.r) + 24; c.height = Math.ceil(L.a + L.d) + 24;
+  set(px * k);                                // sizing a canvas resets its font
+  g.fillStyle = "#000"; g.fillRect(0, 0, c.width, c.height);
+  g.fillStyle = "#fff";
+  const x = 12 + L.l, y = 12 + L.a;
+  L.at ? L.at.forEach(([ch, dx]) => g.fillText(ch, x + dx, y)) : g.fillText(text, x, y);
+  return { canvas: c, cap: g.measureText("H").actualBoundingBoxAscent };
+}
+async function addLettering(v) {
+  const [right, up] = v._frame, opt = (o) => el("select", {}, ...o.map(([k, t]) => new Option(t, k)));
+  const num = (value, min) => el("input", { type: "number", inputMode: "decimal", step: "any", min, value });
+  const text = el("input", { type: "text", required: true, placeholder: "Your text", autocomplete: "off" });
+  const font = opt(FONTS.filter(hasFont).map((f) => [f, f])), bold = el("input", { type: "checkbox" }), ital = el("input", { type: "checkbox" });
+  const height = num(3, 0.3), depth = num(0.3, 0.01), space = num(0, -50), style = opt(schema.lettering.map((x) => [x, x]));
+  const where = opt([["", "Straight onto this view"], ...[right, up].flatMap((a) => [[a, `Around a band whose axis is ${a}`], [a + "i", `Inside a band whose axis is ${a}`]])]);
+  const show = el("div", { className: "sample" });
+  const make = (cap) => textPicture(text.value.trim(), { name: font.value, style: `${ital.checked ? "italic" : ""} ${bold.checked ? "bold" : ""}`, spacing: +space.value || 0 }, cap);
+  const again = () => show.replaceChildren(...(text.value.trim() ? [make(48).canvas] : []));
+  for (const i of [text, font, bold, ital, space]) i.oninput = again;
+  const f = (t, i) => el("label", { className: "f" }, el("span", { textContent: t }), i);
+  const ok = await dialog("Add lettering", el("form", { method: "dialog" }, f("Text", text), f("Font", font), f("Bold", bold), f("Italic", ital), show,
+    f("Height of the capitals (mm)", height), f("Style", style), f("Depth (mm)", depth), f("Extra letter spacing (%)", space), f("Place", where),
+    el("div", { className: "row" }, btn("Cancel", (e) => { e.preventDefault(); $("dlg").close(""); }), el("button", { className: "primary", value: "ok", textContent: "Add" }))));
+  if (ok !== "ok" || !text.value.trim() || !(+height.value > 0) || !(+depth.value > 0)) return;
+  const p = make(260), blob = await new Promise((r) => p.canvas.toBlob(r, "image/png"));
+  const r = await ask("addLettering", { view: v.id, text: text.value.trim(), cap: p.cap, height: +height.value, depth: +depth.value, style: style.value, where: where.value },
+    new Uint8Array(await blob.arrayBuffer()));
+  curRelief = r.id;
+  await take(r.state);
+  say("Lettering placed in the middle of the drawing. Press Move again to put it somewhere else.");
 }
 
 function setLight(f) {
@@ -483,8 +580,11 @@ function modelPanel() {
   const same = (o) => Object.keys(o).map((k) => [k, k]);
   return [
     group("Export",
-      el("div", { className: "row" }, ...["3mf", "stl", "step"].map((f) => el("button", { textContent: f.toUpperCase(), disabled: !st.hasModel || busy, onclick: () => exportAs(f) }))),
+      el("div", { className: "row" }, ...["3mf", "stl", "step"].map((f) => el("button", { textContent: f.toUpperCase(), disabled: !st.hasModel || busy, onclick: () => (f === "step" ? exportStep() : exportAs(f)) }))),
       el("button", { textContent: thinOn ? "Hide thin walls" : "Check wall thickness", disabled: !st.hasModel || busy, onclick: checkWalls }),
+      el("button", { textContent: "Compare with the drawings", disabled: !st.hasModel || busy, onclick: compare }),
+      el("button", { textContent: "Drawing sheet with sizes…", disabled: !st.hasModel || busy, onclick: sheet }),
+      el("button", { textContent: "Share the 3D view…", disabled: !st.hasModel || busy, onclick: share3d }),
       el("p", { className: "note", textContent: "3MF and STL are for printing, STEP is for other CAD programs." })),
     ...fields(schema.print, st.print, (f) => change("print", "", f)),
     group("Metal and light",
@@ -500,7 +600,7 @@ function renderTools() {
   const v = view(), k = v?.kind;
   const fits = { axis: k === "section", boundary: k === "detail", relief: !!v?.reliefs.length, scale_line: ["front", "side", "top", "section"].includes(k), section_line: k !== "section" && k !== "detail", detail_circle: k !== "detail" };
   $("tools").replaceChildren(...(v ? TOOLS.filter(([t]) => fits[t] !== false).map(([t, n]) => {
-    const b = btn(n, () => { if (t !== "origin") originQueue = []; setTool(t); }, draw.tool === t ? "on" : "");
+    const b = btn(n, () => { if (t !== "origin") originQueue = []; t === "straighten" ? startStraighten() : setTool(t); }, draw.tool === t ? "on" : "");
     b.setAttribute("aria-pressed", draw.tool === t);
     return b;
   }) : []));
@@ -512,6 +612,16 @@ function renderBar() {
     kids.push(el("p", {}, `Set origin: ${label(v)} (${v.kind}). Tap the same physical point on every drawing.`),
       s ? btn(`Use ${s[2]}`, () => onDrawn("origin", [s[0], s[1]])) : null,
       btn("Skip", () => { originQueue.shift(); nextOrigin(); }));
+  } else if (v && draw.tool === "straighten") {
+    const paper = el("select", { ariaLabel: "Paper" }, ...schema.sheets.map(([n, x]) => new Option(n, x)));
+    const go = btn("Straighten", () => doStraighten(+paper.value), "primary");
+    go.disabled = !draw.corners;
+    kids.push(el("p", {}, "Paper proportions "), paper, go, btn("Cancel", () => setTool("pan")));
+  } else if (v && ["erase", "draw_line", "fill"].includes(draw.tool)) {
+    const size = (k) => () => { draw.brush = Math.min(60, Math.max(4, draw.brush * k)); say(`Eraser: ${Math.round(draw.brush * 2)} px on the screen. Zoom in for finer work.`); };
+    if (draw.tool === "erase") kids.push(btn("Smaller", size(0.7)), btn("Bigger", size(1.43)));
+    if (v.touch.length) kids.push(btn("Undo last", () => change("view", v.id, { touch: v.touch.slice(0, -1) })), btn(`Clear touch-ups (${v.touch.length})`, () => change("view", v.id, { touch: [] })));
+    kids.push(btn("Done", () => setTool("pan")));
   } else if (v) {
     const toggle = (t, on, cb) => { const b = btn(t, () => { cb(); draw.draw(); renderBar(); }, on ? "on" : ""); b.setAttribute("aria-pressed", on); return b; };
     kids.push(toggle("Snap to lines", draw.snapTo.lines, () => (draw.snapTo.lines = !draw.snapTo.lines)),
@@ -538,7 +648,7 @@ async function build(upto = "") {
     info = r;
     thinOn = false;
     st.hasModel = r.ok;
-    if (r.ok) { ensureViewer().show(r.positions, r.normals); say("Built. Drag to turn, pinch to zoom."); }
+    if (r.ok) { ensureViewer().show(r.positions, r.normals, r.gems); say("Built. Drag to turn, pinch to zoom."); }
     else { viewer?.clear(); viewer?.draw(); say("The build stopped. See what to fix above.", true); }
     showInfo();
   } finally { working(false); }
@@ -547,7 +657,8 @@ function showInfo() {
   if (!info) return $("modelinfo").replaceChildren();
   const list = info.issues.map((i) => el("div", { className: "issue " + i.level, textContent: (i.view ? i.view + ": " : "") + i.message }));
   const size = info.ok ? el("div", { className: "size", textContent: `${info.size.map((x) => x.toFixed(2)).join(" × ")} mm, ${info.weights[light.metal].toFixed(2)} g in ${light.metal}` }) : null;
-  $("modelinfo").replaceChildren(...[size, list.length ? el("details", { className: "issues", open: !info.ok }, el("summary", { textContent: `${list.length} note${list.length > 1 ? "s" : ""} from the drawing check` }), ...list) : null].filter(Boolean));
+  const gems = info.stones ? el("div", { className: "size", textContent: info.stones }) : null;
+  $("modelinfo").replaceChildren(...[size, gems, list.length ? el("details", { className: "issues", open: !info.ok }, el("summary", { textContent: `${list.length} note${list.length > 1 ? "s" : ""} from the drawing check` }), ...list) : null].filter(Boolean));
 }
 async function checkWalls() {
   if (thinOn) { viewer.markThin(null); thinOn = false; return renderRight(); }
@@ -557,12 +668,17 @@ async function checkWalls() {
   finally { working(false); }
 }
 
-const TYPES = { stl: "model/stl", "3mf": "model/3mf", step: "model/step", sketchcad: "application/octet-stream", png: "image/png" };
+const TYPES = { stl: "model/stl", "3mf": "model/3mf", step: "model/step", sketchcad: "application/octet-stream",
+  pdf: "application/pdf", svg: "image/svg+xml", dxf: "image/vnd.dxf", html: "text/html", glb: "model/gltf-binary", usdz: "model/vnd.usdz+zip", png: "image/png" };
 async function hand(bytes, ext, note) {
   const file = new File([bytes], `${name}.${ext}`, { type: TYPES[ext] });
   const share = navigator.canShare?.({ files: [file] });
   const url = URL.createObjectURL(file);
-  await dialog(file.name, note ? el("p", { className: "note", textContent: note }) : null,
+  let ar = null;                             // Apple's own viewer: turn it in the hand or see it in the room
+  if (ext === "usdz" && el("a").relList.supports?.("ar")) {
+    ar = el("a", { href: url, rel: "ar", className: "ar" }, el("img", { src: "./icon-192.png", alt: "" }), "View it in your room");
+  }
+  await dialog(file.name, note ? el("p", { className: "note", textContent: note }) : null, ar,
     el("div", { className: "row" },
       share ? btn("Share or save to Files", async () => {
         try { await navigator.share({ files: [file] }); $("dlg").close(); }
@@ -572,13 +688,44 @@ async function hand(bytes, ext, note) {
       btn("Close", () => $("dlg").close())));
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
-async function exportAs(format) {
+async function exportStep() {
+  const how = !info?.relief ? "step" : await choose("STEP with depth maps", [["Smooth model, without the depth maps", "step"], ["With the depth maps, as flat facets", "step-relief"]]);
+  if (how) await exportAs(how);
+}
+async function sheet() {
+  const sel = (o) => el("select", {}, ...o.map(([k, t]) => new Option(t, k)));
+  const kind = sel([["pdf", "PDF, to scale"], ["svg", "SVG, to scale"], ["dxf", "DXF, full size"]]), paper = sel(schema.papers.map((p) => [p, p]));
+  paper.value = localStorage.paper || "Letter";
+  const f = (t, i) => el("label", { className: "f" }, el("span", { textContent: t }), i);
+  const ok = await dialog("Drawing sheet", el("p", { className: "note", textContent: "Front, top and side views of the model with its sizes." }),
+    el("form", { method: "dialog" }, f("File", kind), f("Paper", paper), el("div", { className: "row" }, btn("Cancel", (e) => { e.preventDefault(); $("dlg").close(""); }), el("button", { className: "primary", value: "ok", textContent: "Make it" }))));
+  if (ok !== "ok") return;
+  localStorage.paper = paper.value;
+  await exportAs(kind.value, paper.value);
+}
+async function share3d() {
+  const how = await choose("Share the 3D view", [["A page that opens in any browser", "html"], ["For iPhone, iPad and Mac (3D and in your room)", "usdz"], ["For the web, Android and 3D programs", "glb"]]);
+  if (how) await exportAs(how);
+}
+async function compare() {
   working(true);
-  say(`Writing ${format.toUpperCase()}…`);
+  say("Comparing with the drawings…");
+  let ms;
+  try { ms = await ask("match_check"); } finally { working(false); }
+  if (!ms.length) return say("There is no front, side or top drawing to compare with.");
+  const off = ms.filter((m) => !m.ok).length;
+  say(off ? `${off} of ${ms.length} drawings differ from the model.` : `All ${ms.length} drawings match the model.`);
+  await dialog("Model against drawings", el("div", { className: "compare" }, ...ms.flatMap((m) => [el("p", { className: "match " + (m.ok ? "ok" : "off"), textContent: m.text }),
+    el("img", { src: "data:image/png;base64," + m.png, alt: "" })])), el("div", { className: "row" }, btn("Close", () => $("dlg").close(), "primary")));
+}
+async function exportAs(format, paper = "A4") {
+  working(true);
+  const ext = format.split("-")[0];
+  say(`Writing ${ext.toUpperCase()}…`);
   let r;
-  try { r = await ask("export", { format, name }); } finally { working(false); }
+  try { r = await ask("export", { format, name, metal: light.metal, paper }); } finally { working(false); }
   say("Ready.");
-  await hand(r.bytes, format, r.note);
+  await hand(r.bytes, ext, r.note);
 }
 
 async function load(bytes, title) {
