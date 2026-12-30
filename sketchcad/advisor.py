@@ -81,7 +81,7 @@ def check(project: Project) -> list[Issue]:
     for v in views:
         r, u, n = v.frame()
         mode = v.effective_section_mode()
-        if mode in ("revolve", "loft") and v.axis:
+        if (mode in ("revolve", "loft") and v.axis) or mode == "sweep" or v.puff > 0:
             has_3d = True
         if mode == "extrude":
             extrude_normals.add(n)
@@ -101,9 +101,13 @@ def check(project: Project) -> list[Issue]:
         sv = geometry_views(project, st) if st.enabled else []
         if not sv:
             continue
-        missing = [v.name or v.kind for v in sv if not v.origin]
+        # (a sweep profile's origin is only the point that rides on its path, and a path's is
+        # where it sits: neither has to match the other drawings)
+        missing = [v.name or v.kind for v in sv if not v.origin
+                   and v.effective_section_mode() not in ("sweep",)]
+        placed = [v for v in sv if v.effective_section_mode() != "sweep"]
         where = f" in step '{st.name}'" if len(project.steps) > 1 else ""
-        if missing and len(missing) < len(sv):
+        if missing and len(missing) < len(placed):
             issues.append(Issue("warning", None, f"Some drawings{where} have an origin and some don't "
                                 f"({', '.join(missing)}). Those are centred on their outline instead, so "
                                 "they can land in the wrong place. Mark the origin on each (Model ▸ Set "
@@ -111,7 +115,15 @@ def check(project: Project) -> list[Issue]:
         elif missing and len(project.steps) > 1:
             issues.append(Issue("info", None, f"No drawing{where} has an origin, so its body is centred on "
                                 "its outline. Mark the origins so the steps line up (Model ▸ Set origins)."))
-        s3d = any(v.effective_section_mode() in ("revolve", "loft") and v.axis for v in sv)
+        modes = [v.effective_section_mode() for v in sv]
+        if "sweep" in modes and "path" not in modes:
+            issues.append(Issue("error", None, f"There's a sweep profile{where} but no path drawing to sweep it "
+                                "along. Add the path (Kind: path), drawn as one line."))
+        if "path" in modes and "sweep" not in modes:
+            issues.append(Issue("warning", None, f"There's a path drawing{where} but no profile to sweep along "
+                                "it. Add a section drawing and set 'Section makes' to sweep."))
+        s3d = any(v.effective_section_mode() in ("revolve", "loft") and v.axis for v in sv) or \
+            ("sweep" in modes and "path" in modes) or any(v.puff > 0 for v in sv)
         sn = {v.frame()[2] for v in sv if v.effective_section_mode() == "extrude"}
         if not s3d and len(sn) < 2:
             where = f"step '{st.name}'" if len(project.steps) > 1 else "the model"
@@ -152,6 +164,25 @@ def check(project: Project) -> list[Issue]:
             gray = load_gray(v.image_path)
         except FileNotFoundError as ex:
             issues.append(Issue("error", name, str(ex)))
+            continue
+        if v.kind == "path":
+            from .sweep import SweepError, path_lines, path_pixels
+            try:
+                path_pixels(v, gray)
+            except SweepError as ex:
+                issues.append(Issue("error", name, f"{ex} Crop to the line, or raise 'Close gaps' if it has breaks."))
+            wv = project.view_by_id(v.width_rails) if v.width_rails else None
+            if v.width_rails and (wv is None or wv.kind != "path"):
+                issues.append(Issue("warning", name, "Its width rails must be a path drawing (Kind: path)."))
+            elif wv is not None:
+                try:
+                    _, wclosed, wrails = path_lines(wv, load_gray(wv.image_path))
+                    if wrails is None and not wclosed:
+                        issues.append(Issue("warning", name, f"Its width rails ({wv.name or 'path'}) show one "
+                                            "open line: draw two lines (the two edges), or one closed outline, "
+                                            "left to right along the path."))
+                except (SweepError, FileNotFoundError) as ex:
+                    issues.append(Issue("warning", name, f"Its width rails can't be read: {ex}"))
             continue
         mask, _ = view_mask(v, gray, project)
         if not mask.any():

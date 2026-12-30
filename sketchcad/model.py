@@ -16,7 +16,7 @@ VIEW_FRAMES = {
     "top": ("X", "Y", "Z"),     # looking down along -Z
 }
 SECTION_PLANES = ("front", "side", "top")
-VIEW_KINDS = ("front", "side", "top", "section", "detail", "reference")
+VIEW_KINDS = ("front", "side", "top", "section", "path", "detail", "reference")
 
 # How a section view becomes 3D.
 #   auto     revolve if it has an axis, otherwise extrude through
@@ -26,7 +26,9 @@ VIEW_KINDS = ("front", "side", "top", "section", "detail", "reference")
 #            axis (clockwise from 12 o'clock as seen in the front view); without an axis it is
 #            an offset in mm along the plane's normal. All loft sections in the same plane
 #            are blended into one body.
-SECTION_MODES = ("auto", "extrude", "revolve", "loft")
+#   sweep    a profile carried along a path drawing (see sweep.py); `station` is % along the path
+RAIL_FITS = ("stretch", "uniform")
+SECTION_MODES = ("auto", "extrude", "revolve", "loft", "sweep")
 # Curve fitting for outlines.
 #   corners  keeps sharp corners sharp, straight runs straight, smooth curves elsewhere
 #   smooth   one smooth closed spline (corners get rounded)
@@ -40,6 +42,11 @@ SYMMETRY_MODES = ("none", "left-right", "top-bottom", "both")
 BLEND_MODES = ("catmull-rom", "smoothstep", "linear")
 # How a step combines with the model built so far.
 STEP_OPS = ("add", "cut", "intersect")
+# Copies of a step's body: none, evenly around a model axis through the origin, along a path drawing,
+# in a straight row (centred on where it was drawn), or the body plus its mirror image across the
+# plane through the origin that is square to that axis (mirror X flips left and right).
+REPEAT_MODES = ("none", "around X", "around Y", "around Z", "along path", "row along X", "row along Y",
+                "row along Z", "mirror X", "mirror Y", "mirror Z")
 # Dimension kinds:
 #   h  horizontal distance between the two points       v  vertical distance
 #   a  straight (aligned) distance                      d  diameter: points on opposite sides
@@ -163,8 +170,37 @@ class View:
     # Model origin (0, 0) in this image, [x, y] pixels; None = centre of the outline
     origin: Optional[list[float]] = None
     reliefs: list[Relief] = field(default_factory=list)
+    # Path drawings (kind "path"): the swept profile turns by `twist` degrees over the whole path
+    # and ends at `taper` % of its size (a closed path: at the far side, halfway round).
+    twist: float = 0.0
+    taper: float = 100.0
+    # ... and can climb out of its plane: a closed path goes round `turns` times (a coil), the path
+    # rises `rise` mm along the plane's normal from start to end, and `height_graph` (the id of
+    # another path drawing, read left to right as height along the path) lifts it by any profile.
+    turns: float = 1.0
+    rise: float = 0.0
+    height_graph: str = ""
+    # Two-rail sweeps. A path drawn as two lines (rails) has its centre line halfway between them,
+    # and the profile is fitted between the rails at every station: its bottom on one rail, its
+    # top on the other (the inside and outside of a band, so its thickness follows the drawing).
+    # `width_rails` (the id of another path drawing with two lines, or one closed outline, read
+    # left to right along the path) sets the profile's width the same way. `rail_fit`: "stretch"
+    # fits only the railed direction(s); "uniform" scales the whole profile with the rails.
+    width_rails: str = ""
+    rail_fit: str = "stretch"
+    # Front / side / top views: puff the outline into a rounded body `puff` mm thick at its
+    # thickest (see puff.py): profile "full", "soft" or "rim", over an edge `puff_edge` mm wide
+    # (0 = all the way to the middle), on "both" sides or the "front" only (flat back).
+    puff: float = 0.0
+    puff_profile: str = "full"
+    puff_edge: float = 0.0
+    puff_side: str = "both"
+    # Sections that revolve: how far round (degrees), centred on where the profile is drawn.
+    revolve_angle: float = 360.0
 
     def effective_section_mode(self) -> str:
+        if self.kind == "path":
+            return "path"
         if self.kind != "section":
             return "extrude"
         if self.section_mode == "auto":
@@ -173,7 +209,7 @@ class View:
 
     def frame(self):
         """(right_axis, up_axis, normal_axis) for this view in model space."""
-        key = self.section_plane if self.kind == "section" else self.kind
+        key = self.section_plane if self.kind in ("section", "path") else self.kind
         return VIEW_FRAMES.get(key)
 
 
@@ -186,6 +222,25 @@ class Step:
     enabled: bool = True
     offset: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
     id: str = field(default_factory=new_id)
+    # Turn the body about the origin (degrees about X, then Y, then Z), before it is moved.
+    rotate: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    # Repeat: copies (including the original) spread over `span` degrees around the axis (360 =
+    # all the way round, evenly; less = centred on where it was drawn), or along a path drawing
+    # (`repeat_path` = its id): each copy's origin lands on the path, turned with it if path_align.
+    repeat: str = "none"
+    copies: int = 6
+    span: float = 360.0
+    repeat_path: str = ""
+    path_align: bool = True
+    alternate: float = 0.0     # along a path: every other copy turned this much about the path (chain links)
+    spacing: float = 5.0       # rows: mm between copies
+    # Finishing: round every edge of this step's body (mm), round the seam where it meets the
+    # model (mm), hollow it to a wall thickness (mm, 0 = solid), open on one side (see
+    # finishing.HOLLOW_OPEN).
+    round_edges: float = 0.0
+    round_join: float = 0.0
+    hollow: float = 0.0
+    hollow_open: str = "top"
 
 
 @dataclass
@@ -198,12 +253,27 @@ class Settings:
     min_area_frac: float = 0.002   # ignore drawn blobs smaller than this fraction of the image
 
 
+PRINT_ORIENTS = ("as drawn (top up)", "upside down", "front up (on its back)", "back up (on its face)",
+                 "right side up", "left side up", "auto (largest flat side down)")
+
+
+@dataclass
+class PrintSettings:
+    """How the model goes to the printer (STL, 3MF, Send to slicer). STEP stays as modelled."""
+    orient: str = "as drawn (top up)"   # see PRINT_ORIENTS: which side of the model faces up
+    shrink_pct: float = 0.0             # scale up by this % to make up for casting shrinkage
+    min_wall: float = 0.6               # mm: the print check flags anything thinner
+    format: str = "3mf"                 # file handed to the slicer: "3mf" or "stl"
+    on_plate: bool = True               # move the part onto the build plate (lowest point z = 0)
+
+
 @dataclass
 class Project:
     views: list[View] = field(default_factory=list)
     units: str = "mm"
     settings: Settings = field(default_factory=Settings)
     steps: list[Step] = field(default_factory=lambda: [Step()])
+    print: PrintSettings = field(default_factory=PrintSettings)
     path: Optional[str] = None  # where the project file lives (not saved)
 
     # ---- lookups
@@ -221,7 +291,7 @@ class Project:
     def to_json(self) -> dict:
         base = os.path.dirname(os.path.abspath(self.path)) if self.path else None
         out = {"version": 3, "units": self.units, "settings": asdict(self.settings),
-               "steps": [asdict(s) for s in self.steps], "views": []}
+               "steps": [asdict(s) for s in self.steps], "print": asdict(self.print), "views": []}
         for v in self.views:
             d = asdict(v)
             if base:
@@ -277,4 +347,7 @@ class Project:
         settings = Settings(**{k: v for k, v in data.get("settings", {}).items() if k in sknown})
         tknown = set(Step.__dataclass_fields__)
         steps = [Step(**{k: v for k, v in sd.items() if k in tknown}) for sd in data.get("steps", [])] or [Step()]
-        return cls(views=views, units=data.get("units", "mm"), settings=settings, steps=steps, path=path)
+        pknown = set(PrintSettings.__dataclass_fields__)
+        pset = PrintSettings(**{k: v for k, v in data.get("print", {}).items() if k in pknown})
+        return cls(views=views, units=data.get("units", "mm"), settings=settings, steps=steps, print=pset,
+                   path=path)
