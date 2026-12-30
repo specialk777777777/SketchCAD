@@ -53,7 +53,7 @@ async function run(device, tag) {
   await page.waitForSelector("#dlg[open]");
   await page.click("#dlg summary");
   await page.fill("#dlg details input", "7");
-  await page.waitForFunction(() => document.querySelector("#dlg input[type=number]").value === "17.32");
+  await page.waitForFunction(() => document.querySelector("#dlg input.size").value === "17.32");
   await page.click("#dlg button[value=ok]");
   const dims = () => page.evaluate(() => document.querySelectorAll("#right .dim").length);
   await page.waitForFunction(() => document.querySelectorAll("#right .dim").length === 4);
@@ -62,6 +62,26 @@ async function run(device, tag) {
   await page.waitForFunction(() => document.querySelectorAll("#right .dim").length === 3);
   check((await dims()) === 3, "undo takes it back");
 
+  // One tap on the outer circle measures it; the base drawing shows over the side view
+  await page.click("#tools >> text=Dimension");
+  const top = await page.evaluate(() => { const d = window.__drawing, f = d.read.features.find((x) => x.kind !== "line"); const [x, y] = f.outline ? f.outline[0] : [f.centre[0] + f.radius, f.centre[1]]; return { x: x * d.t.s + d.t.x, y: y * d.t.s + d.t.y }; });
+  await page.mouse.click(box.x + top.x, box.y + top.y);
+  await page.waitForSelector("#dlg[open]");
+  await page.fill("#dlg input.size", "2,1 cm");
+  await page.click("#dlg button[value=ok]");
+  await page.waitForFunction(() => document.querySelectorAll("#right .dim").length === 4 && /21/.test(document.querySelectorAll("#right .dim")[3].textContent));
+  check(true, "a tap on a drawn curve measures it, and 2,1 cm is read as 21 mm");
+  await page.click("#undo");
+  const small = (await page.viewportSize()).width < 900;
+  if (small) await page.click("footer >> text=Settings");
+  await page.click("#right >> text=Make this the base drawing");
+  await page.waitForFunction(() => /base/.test(document.querySelector("#left .view small").textContent));
+  if (small) await page.click("footer >> text=Drawings");
+  await page.click("#left >> text=Side");
+  await page.waitForFunction(() => window.__drawing.aid?.ghosts.length === 1 && window.__drawing.aid.frame, null, { timeout: 60000 });
+  await page.waitForTimeout(300);
+  await shot("lineup");
+  check(await page.evaluate(() => window.__drawing.aid.matches.every((m) => m.ok)), "the side view lines up with the base drawing");
   const t1 = Date.now();
   await page.click("#build");
   await page.waitForSelector("#modelinfo .size", { timeout: 180000 });

@@ -24,7 +24,7 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDia
                                QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMessageBox,
                                QPushButton, QSlider, QSpinBox, QSplitter, QTableWidget, QTableWidgetItem,
                                QScrollArea, QStackedWidget, QTreeWidget, QTreeWidgetItem, QMenu,
-                               QInputDialog,
+                               QInputDialog, QToolButton,
                                QTabWidget, QToolBar, QVBoxLayout, QWidget)
 
 from .model import (BLEND_MODES, FIT_MODES, RAIL_FITS, REPEAT_MODES, SECTION_MODES, SECTION_PLANES, STEP_OPS, SYMMETRY_MODES,
@@ -33,7 +33,11 @@ from .model import (BLEND_MODES, FIT_MODES, RAIL_FITS, REPEAT_MODES, SECTION_MOD
 from .curves import fit_outline
 from . import petrel_qt as P
 from .ringsizes import ring_size_to_diameter
-from .silhouette import outlines
+from .assist import (GHOST_COLORS, PREFS, InlineSize, Magnifier, ProjectDialog, draw_grid, ghost_pixmap)
+from .layout import (accuracy_for, aligned_origin, compare, frames, ghost, grid_step, guides, shared_axes,
+                     visible_grid)
+from .silhouette import outlines, view_ink
+from .snapping import SnapEngine, to_grid
 
 DIM_COLOR = QColor(P.C["red"])
 AXIS_COLOR = QColor(30, 120, 220)
@@ -42,6 +46,7 @@ OUTLINE_COLOR = QColor(255, 140, 0)
 LINK_COLOR = QColor(150, 40, 200)
 ORIGIN_COLOR = QColor(0, 150, 150)
 RELIEF_COLOR = QColor(230, 40, 200)
+SCALE_COLOR = QColor(20, 110, 60)
 DIM_NAMES = {"h": "horizontal", "v": "vertical", "a": "aligned", "d": "diameter Ø",
              "r": "radius R", "ang": "angle"}
 
@@ -95,7 +100,7 @@ class SettingsDialog(QDialog):
         self.fillet.setValue(st.fillet)
         self.fillet.setToolTip("Round every edge of the finished model (0 = off)")
         self.tol = QDoubleSpinBox()
-        self.tol.setRange(0.001, 1)
+        self.tol.setRange(0.001, 20)
         self.tol.setDecimals(3)
         self.tol.setSingleStep(0.005)
         self.tol.setSuffix(" mm")
@@ -125,13 +130,24 @@ class SettingsDialog(QDialog):
         st.fillet = self.fillet.value()
         st.stl_tolerance = self.tol.value()
         st.min_area_frac = self.blob.value() / 100
+def typed_ring_size(text: str) -> tuple[float, str] | None:
+    """(inner diameter, label) for a size typed as "US 7", "uk n 1/2" or "EU 54"; None if it isn't one."""
+    t = text.strip().upper().replace("1/2", "½")
+    for i, names in enumerate((("US", "CA"), ("UK", "AU"), ("EU", "ISO"))):
+        for n in names:
+            if t.startswith(n):
+                d = ring_size_to_diameter(i, t[len(n):])
+                return (d, f"ID ({n} {t[len(n):].strip()})") if d else None
+    return None
+
+
 class DimensionDialog(QDialog):
     def __init__(self, parent, dim: Dimension):
         super().__init__(parent)
         self.setWindowTitle("Dimension")
         f = QFormLayout(self)
         self.value = QDoubleSpinBox()
-        self.value.setRange(0.001, 100000)
+        self.value.setRange(0.001, 1000000)
         self.value.setDecimals(3)
         self.value.setSuffix("°" if dim.orient == "ang" else " mm")
         self.value.setValue(dim.value or (90.0 if dim.orient == "ang" else 1.0))
@@ -193,6 +209,7 @@ def relief_qtransform(r: Relief, w: int, h: int) -> QTransform:
 class Canvas(QGraphicsView):
     """Shows one view's image with its overlays and handles the drawing tools."""
     drawn = Signal(str, object)   # tool name, data (points in image pixels)
+    readout = Signal(str)         # where the pointer is, for the status bar
 
     def __init__(self):
         super().__init__()
@@ -222,27 +239,235 @@ class Canvas(QGraphicsView):
         # Origin tool: points a click snaps to (outline centre, hole centres), [(x, y, label)]
         self.snap_points: list[tuple[float, float, str]] = []
         self._hover_items = []
+        # Drafting aids. MainWindow fills these in (_refresh_assist).
+        self.prefs = dict(PREFS)
+        self.snapper = SnapEngine()
+        self.frame = None                # layout.Frame of this drawing: pixels <-> mm
+        self.grid_mm, self.grid_sub = 1.0, 5
+        self.refs = []                   # drawings shown on this one: [(Frame, Ghost, guides)]
+        self.ghost_items = []
+        self.ghost_opacity = 0.45
+        self.lineup_axes = (False, False)   # which way the shown drawing can be dragged
+        self._ghost_drag: QPointF | None = None
+        self._ghost_home = []
+        self.zoomed = False
+        self._press = QPointF()
+        self.pending_dim: Dimension | None = None   # drawn, its size still being typed
+        self._inline: InlineSize | None = None
+        self.magnifier = Magnifier(self)
+        self.setMouseTracking(True)
         self.set_tool("pan")
 
     def drawForeground(self, painter, rect):
         super().drawForeground(painter, rect)
+        if self.image_item is None:
+            return
+        fr = self.frame if self.frame is not None and not self.frame.provisional else None
+        if fr is not None and self.prefs["grid"]:
+            area = rect.intersected(self.image_item.sceneBoundingRect())
+            if not area.isEmpty():
+                draw_grid(painter, area, fr, self.grid_mm, self.grid_sub, self.transform().m11())
+        axes = None
+        if fr is not None:
+            axes = ((lambda x: float(fr.to_mm([[x, 0]])[0, 0]), lambda u: float(fr.x_px([u])[0])),
+                    (lambda y: float(fr.to_mm([[0, y]])[0, 1]), lambda v: float(fr.y_px([v])[0])))
+        P.draw_rulers(painter, self.viewport().rect(), self.mapToScene, unit="mm" if fr is not None else "px",
+                      axes=axes)
+
+    # ---- drafting aids
+    def screen_px(self, n: float) -> float:
+        """n screen pixels, in pixels of the drawing."""
+        return n / max(1e-9, self.transform().m11())
+
+    def snap(self, p: QPointF, free: bool = False, grid: bool = True) -> tuple[QPointF, str]:
+        """Where a click at p lands with snapping as switched on (Alt = free), and what it caught."""
+        if free or self.image_item is None:
+            return p, ""
+        if self.prefs["snap_lines"]:
+            s = self.snapper.lines(p.x(), p.y(), self.screen_px(11))
+            if s:
+                return QPointF(s.x, s.y), s.label
+        if grid and self.prefs["snap_grid"] and self.frame is not None and not self.frame.provisional:
+            z = self.transform().m11() / min(self.frame.mm_per_px())
+            s = to_grid(self.frame, p.x(), p.y(), visible_grid(self.grid_mm, self.grid_sub, z)[1])
+            return QPointF(s.x, s.y), s.label
+        return p, ""
+
+    SNAP_TOOLS = ("dimension", "diameter", "radius", "angle", "axis", "section_line", "detail_circle",
+                  "detail_boundary", "scale", "origin")
+
+    def _land(self, e) -> tuple[QPointF, str]:
+        """The scene point a mouse event means for the current tool: snapped, and kept level or
+        upright from the drag's start while Shift is held."""
+        p = self._pt(e)
+        free = bool(e.modifiers() & Qt.AltModifier)
+        if self.tool == "origin":
+            q, name = self.snapped_origin(p, free)
+            return (q, name) if name else self.snap(p, free, grid=False)
+        if self.tool not in self.SNAP_TOOLS:
+            return p, ""
+        q, name = self.snap(p, free)
+        s = self._drag_start
+        if s is not None and e.modifiers() & Qt.ShiftModifier and self.tool in self.LINE_TOOLS:
+            q = QPointF(q.x(), s.y()) if abs(p.x() - s.x()) >= abs(p.y() - s.y()) else QPointF(s.x(), q.y())
+        return q, name
+
+    def _aim(self, e, q: QPointF, name: str):
+        """Hover feedback for the drawing tools: magnifier, snap mark, and the edge a click measures."""
+        raw = self._pt(e)
+        text = self._where(q)
+        self.readout.emit(text + (f"   snap: {name}" if name else ""))
+        if self.prefs["magnifier"]:
+            self.magnifier.follow(e.position().toPoint(), raw, q, name, text)
+        else:
+            self.magnifier.hide()
+        if self.tool == "origin":
+            return                       # has its own cross
+        self._clear_hover()
+        if name:
+            r = self.screen_px(6)
+            pen = QPen(QColor(P.C["red"]), 2)
+            pen.setCosmetic(True)
+            it = self.scene().addRect(q.x() - r, q.y() - r, 2 * r, 2 * r, pen)
+            it.setZValue(9)
+            self._hover_items.append(it)
+        if self.tool == "dimension" and self._drag_start is None and not e.modifiers() & Qt.AltModifier:
+            ft = self.snapper.feature_at(raw.x(), raw.y(), self.screen_px(8))
+            if ft is not None:
+                pen = QPen(QColor(P.C["amber"]), 4)
+                pen.setCosmetic(True)
+                if ft.kind == "line":
+                    it = self.scene().addLine(*ft.pts[0], *ft.pts[1], pen)
+                elif ft.kind == "loop":
+                    path = QPainterPath(QPointF(*ft.outline[0]))
+                    for q0 in ft.outline[1:]:
+                        path.lineTo(QPointF(*q0))
+                    it = self.scene().addPath(path, pen)
+                else:
+                    r = ft.radius
+                    it = self.scene().addEllipse(ft.centre[0] - r, ft.centre[1] - r, 2 * r, 2 * r, pen)
+                it.setOpacity(0.7)
+                it.setZValue(8)
+                self._hover_items.append(it)
+
+    def _where(self, q: QPointF) -> str:
+        fr = self.frame
+        if fr is None or fr.provisional:
+            return f"{q.x():.0f}, {q.y():.0f} px"
+        s = self._drag_start
+        u, v = fr.to_mm([[q.x(), q.y()]])[0]
+        if s is not None:
+            du, dv = fr.to_mm([[q.x(), q.y()]])[0] - fr.to_mm([[s.x(), s.y()]])[0]
+            return f"{np.hypot(du, dv):.4g} mm  ({abs(du):.4g} x {abs(dv):.4g})"
+        return f"{fr.axes[0]} {u:.2f}  {fr.axes[1]} {v:.2f} mm"
+
+    def measure(self, d: Dimension) -> float:
+        """What a new dimension measures by the drawing's present scale (0 if it has none)."""
+        if d.orient == "ang":
+            a = np.arctan2(d.y2 - d.y1, d.x2 - d.x1) - np.arctan2(d.y3 - d.y1, d.x3 - d.x1)
+            return float(abs((np.degrees(a) + 180) % 360 - 180))
+        fr = self.frame
+        if fr is None or fr.provisional:
+            return 0.0
+        a, b = fr.to_mm([[d.x1, d.y1], [d.x2, d.y2]])
+        du, dv = abs(b - a)
+        return float({"h": du, "v": dv}.get(d.orient, np.hypot(du, dv)))
+
+    def type_size(self, at: QPointF, kinds, kind, measured, special, accept, more=None):
+        """Open the size box at a point of the drawing."""
+        self.close_size()
+        self.magnifier.hide()
+
+        def closed(f, *a):
+            self._inline = None
+            self.pending_dim = None
+            self.redraw_overlays()
+            self.setFocus()
+            f(*a)
+        self._inline = InlineSize(self.viewport(), kinds, kind, measured, special,
+                                  lambda *a: closed(accept, *a), lambda: closed(lambda: None),
+                                  (lambda: closed(more)) if more else None)
+        self._inline.open_at(self.mapFromScene(at))
+
+    def close_size(self):
+        if self._inline is not None:
+            self._inline.cancel()
+
+    def draw_ghosts(self):
+        """The other drawings shown on this one, and their edges carried across."""
+        sc = self.scene()
+        for it in self.ghost_items:
+            if it.scene() is sc:
+                sc.removeItem(it)
+        self.ghost_items = []
+        if self.image_item is None:
+            return
+        area = self.image_item.sceneBoundingRect()
+        full = QRectF(area)
+        for _, g, _ in self.refs:
+            full = full.united(QRectF(g.x, g.y, g.alpha.shape[1] * g.scale, g.alpha.shape[0] * g.scale))
+        sc.setSceneRect(full.adjusted(-200, -200, 200, 200))
+        for n, (fr, g, lines) in enumerate(self.refs):
+            col = QColor(*GHOST_COLORS[n % len(GHOST_COLORS)])
+            h, w = g.alpha.shape
+            rect = QRectF(g.x, g.y, w * g.scale, h * g.scale)
+            if g.placed == "beside":           # a sheet of paper for it, off the edge of this image
+                sheet = sc.addRect(rect, QPen(Qt.NoPen), QBrush(QColor(244, 241, 233)))
+                sheet.setZValue(-1)
+                self.ghost_items.append(sheet)
+            it = sc.addPixmap(ghost_pixmap(g, col.getRgb()[:3]))
+            it.setPos(g.x, g.y)
+            it.setScale(g.scale)
+            it.setTransformationMode(Qt.SmoothTransformation)
+            it.setOpacity(self.ghost_opacity if g.placed == "on top" else min(1.0, self.ghost_opacity + 0.25))
+            it.setZValue(1.7)
+            self.ghost_items.append(it)
+            tag = self._label(f"{fr.view.name or fr.view.kind} [{fr.view.kind}]", col,
+                              QPointF(rect.center().x(), rect.top()), "below")
+            self.ghost_items.append(tag)
+            if n and len(self.refs) > 1:
+                continue                       # guide lines from the first drawing only: more is a tangle
+            pen = QPen(col, 1, Qt.DashLine)
+            pen.setCosmetic(True)
+            for kind, at, _name in lines:
+                ln = sc.addLine(at, full.top(), at, full.bottom(), pen) if kind == "x" else \
+                    sc.addLine(full.left(), at, full.right(), at, pen)
+                ln.setZValue(2)
+                ln.setOpacity(0.8)
+                self.ghost_items.append(ln)
+
+    def fit_all(self):
+        """Zoom to the drawing and whatever is shown around it."""
         if self.image_item is not None:
-            P.draw_rulers(painter, self.viewport().rect(), self.mapToScene, unit="px")
+            self.fitInView(self.scene().sceneRect().adjusted(160, 160, -160, -160), Qt.KeepAspectRatio)
+
+    def keyPressEvent(self, e):
+        step = {Qt.Key_Left: (-1, 0), Qt.Key_Right: (1, 0), Qt.Key_Up: (0, -1), Qt.Key_Down: (0, 1)}.get(e.key())
+        if self.tool == "lineup" and step and self.refs:
+            n = self.screen_px(10 if e.modifiers() & Qt.ShiftModifier else 1)
+            self.drawn.emit("lineup", [step[i] * n * self.lineup_axes[i] for i in (0, 1)])
+            return
+        super().keyPressEvent(e)
 
     # tools
     def set_tool(self, tool: str):
         self.tool = tool
         self._angle_pending = None
         self._clear_hover()
+        self.magnifier.hide()
         self.setDragMode(QGraphicsView.ScrollHandDrag if tool == "pan" else QGraphicsView.NoDrag)
         self.viewport().setCursor(Qt.OpenHandCursor if tool == "pan" else
-                                  Qt.SizeAllCursor if tool == "relief" else Qt.CrossCursor)
+                                  Qt.SizeAllCursor if tool in ("relief", "lineup") else Qt.CrossCursor)
         if self.view is not None:
             self.redraw_overlays()      # grab handles show with Pan only
 
     def show_view(self, view: View | None):
+        self.close_size()
         sc = self.scene()
+        self._rubber = None
+        self._drag_start = None
         sc.clear()
+        self.ghost_items = []
         self.overlay_items = []
         self.fit_items = []
         self.relief_items = []
@@ -250,9 +475,14 @@ class Canvas(QGraphicsView):
         self._hover_items = []
         if view is not self.view:
             self.snap_points = []
+            self.snapper.clear()
+            self.frame = None
+            self.refs = []
         keep = self.keep_zoom and self.view is not None and view is not None \
             and self.view.image_path == view.image_path
         self.keep_zoom = False
+        self.zoomed = keep          # the view was zoomed by hand: leave it alone
+        self.readout.emit("")
         self.view = view
         if view is None:
             return
@@ -336,6 +566,10 @@ class Canvas(QGraphicsView):
             ln.setZValue(3)
             t = self._label("revolve axis", AXIS_COLOR, QPointF((x1 + x2) / 2, (y1 + y2) / 2), "above")
             self.overlay_items += [ln, t]
+        if v.scale_line:
+            x1, y1, x2, y2, mm = v.scale_line
+            d = Dimension(x1, y1, x2, y2, mm, "a", "scale")
+            self.overlay_items += self._draw_dim(d, SCALE_COLOR, lw)
         if v.origin:
             x, y = v.origin
             r = lw * 8
@@ -395,6 +629,8 @@ class Canvas(QGraphicsView):
         for i, d in enumerate(v.dimensions):
             col = QColor(P.C["amber"]) if i == self.selected_dim else DIM_COLOR
             self.overlay_items += self._draw_dim(d, col, lw)
+        if self.pending_dim is not None:
+            self.overlay_items += self._draw_dim(self.pending_dim, QColor(P.C["amber_lo"]), lw)
         if self.tool == "pan":
             for x, y, _ in self._handles():
                 hd = QGraphicsRectItem(-3.5, -3.5, 7, 7)
@@ -439,6 +675,9 @@ class Canvas(QGraphicsView):
             out += [(d.x1, d.y1, setter(d, "x1", "y1")), (d.x2, d.y2, setter(d, "x2", "y2"))]
             if d.orient == "ang":
                 out.append((d.x3, d.y3, setter(d, "x3", "y3")))
+        if v.scale_line:
+            out += [(v.scale_line[0], v.scale_line[1], list_pt(v.scale_line, 0)),
+                    (v.scale_line[2], v.scale_line[3], list_pt(v.scale_line, 2))]
         if v.origin:
             out.append((v.origin[0], v.origin[1], list_pt(v.origin, 0)))
         if v.axis:
@@ -620,7 +859,7 @@ class Canvas(QGraphicsView):
         t = lw * 5
         for q in (a, b):
             items.append(sc.addLine(q.x() - nx * t, q.y() - ny * t, q.x() + nx * t, q.y() + ny * t, pen))
-        txt = d.text()
+        txt = d.text() if d.value else "?"
         mid = (a + b) / 2
         horizontal = abs(vx) >= abs(vy)
         anchor = QPointF(mid.x(), mid.y() - t) if horizontal else QPointF(mid.x() + t, mid.y())
@@ -643,14 +882,21 @@ class Canvas(QGraphicsView):
             self.draw_reliefs()
             self.drawn.emit("relief", None)
             return
+        if self.tool == "lineup" and mods & Qt.ShiftModifier and d and self.refs:
+            self.drawn.emit("lineup_scale", 1.01 ** (-d / 120.0))
+            return
+        self.close_size()
+        self.magnifier.hide()
+        self.zoomed = True
         f = 1.25 if d > 0 else 0.8
         self.scale(f, f)
 
-    LINE_TOOLS = ("dimension", "diameter", "radius", "angle", "axis", "section_line")
+    LINE_TOOLS = ("dimension", "diameter", "radius", "angle", "axis", "section_line", "scale")
     CIRCLE_TOOLS = ("detail_circle", "detail_boundary")
     TOOL_COLORS = {"dimension": DIM_COLOR, "diameter": DIM_COLOR, "radius": DIM_COLOR, "angle": DIM_COLOR,
                    "axis": AXIS_COLOR, "crop": CROP_COLOR, "section_line": LINK_COLOR,
-                   "detail_circle": LINK_COLOR, "detail_boundary": LINK_COLOR, "origin": ORIGIN_COLOR}
+                   "detail_circle": LINK_COLOR, "detail_boundary": LINK_COLOR, "origin": ORIGIN_COLOR,
+                   "scale": SCALE_COLOR}
 
     def _pt(self, e):
         return self.mapToScene(e.position().toPoint())
@@ -666,6 +912,16 @@ class Canvas(QGraphicsView):
                 self.window().statusBar().showMessage(
                     "Select a depth map that isn't applied yet (or press 'Move again') to place it.", 5000)
                 return
+        if self.tool == "lineup" and e.button() == Qt.LeftButton:
+            if self.refs and any(self.lineup_axes):
+                self._ghost_drag = self._pt(e)
+                self._ghost_home = [(it, it.pos()) for it in self.ghost_items]
+                self.viewport().setCursor(Qt.ClosedHandCursor)
+            else:
+                self.window().statusBar().showMessage(
+                    "Nothing to line up here: open a drawing other than the base, and pick what to show over it "
+                    "under Scale and line-up.", 6000)
+            return
         if self.tool == "pan" and e.button() == Qt.LeftButton and self.view and self.image_item:
             move = self._hit_handle(self._pt(e))
             if move is not None:
@@ -676,12 +932,15 @@ class Canvas(QGraphicsView):
         if self.tool != "pan" and e.button() == Qt.LeftButton and self.view and self.image_item:
             if self._angle_pending is not None:
                 vtx, arm1 = self._angle_pending
-                p = self._pt(e)
+                p, _ = self._land(e)
                 self._angle_pending = None
                 self._clear_rubber()
                 self.drawn.emit("angle", [vtx.x(), vtx.y(), arm1.x(), arm1.y(), p.x(), p.y()])
                 return
-            self._drag_start = self._pt(e)
+            self._drag_start = None
+            p, _ = self._land(e)
+            self._press = self._pt(e)
+            self._drag_start = p
             return
         if e.button() == Qt.MiddleButton:
             self.setDragMode(QGraphicsView.ScrollHandDrag)
@@ -713,6 +972,8 @@ class Canvas(QGraphicsView):
         if self.image_item is None:
             return
         q, name = self.snapped_origin(p, free)
+        if not name:
+            q, name = self.snap(p, free, grid=False)
         pen = QPen(ORIGIN_COLOR, 1.5)
         pen.setCosmetic(True)
         r = 18.0 / max(1e-9, self.transform().m11())
@@ -725,13 +986,30 @@ class Canvas(QGraphicsView):
 
     def leaveEvent(self, e):
         self._clear_hover()
+        self.magnifier.hide()
+        self.readout.emit("")
         super().leaveEvent(e)
 
     def mouseMoveEvent(self, e):
         p = self._pt(e)
+        if self._ghost_drag is not None:
+            d = p - self._ghost_drag
+            by = QPointF(d.x() * self.lineup_axes[0], d.y() * self.lineup_axes[1])
+            for it, home in self._ghost_home:
+                it.setPos(home + by)
+            return
         if self.tool == "origin" and self._handle_drag is None:
             self._show_origin_hover(p, bool(e.modifiers() & Qt.AltModifier))
+        if self.tool in self.SNAP_TOOLS and self.image_item is not None and self._handle_drag is None \
+                and not e.buttons() & Qt.MiddleButton:
+            p, name = self._land(e)
+            self._aim(e, p, name)
+        elif self.image_item is not None:
+            self.readout.emit(self._where(p))
         if self._handle_drag is not None:
+            p, name = self.snap(p, bool(e.modifiers() & Qt.AltModifier))
+            if self.prefs["magnifier"]:
+                self.magnifier.follow(e.position().toPoint(), self._pt(e), p, name, self._where(p))
             self._handle_drag(p.x(), p.y())
             self.redraw_overlays()
             return
@@ -755,8 +1033,6 @@ class Canvas(QGraphicsView):
             return
         if self._drag_start is not None:
             s = self._drag_start
-            if e.modifiers() & Qt.ShiftModifier and self.tool in self.LINE_TOOLS:
-                p = self._snap(s, p)
             self._clear_rubber()
             pen = QPen(self.TOOL_COLORS.get(self.tool, DIM_COLOR), 2)
             pen.setCosmetic(True)
@@ -771,13 +1047,13 @@ class Canvas(QGraphicsView):
             return
         super().mouseMoveEvent(e)
 
-    @staticmethod
-    def _snap(s, p):
-        if abs(p.x() - s.x()) >= abs(p.y() - s.y()):
-            return QPointF(p.x(), s.y())
-        return QPointF(s.x(), p.y())
-
     def mouseReleaseEvent(self, e):
+        if self._ghost_drag is not None and e.button() == Qt.LeftButton:
+            d = self._pt(e) - self._ghost_drag
+            self._ghost_drag = None
+            self.viewport().setCursor(Qt.SizeAllCursor)
+            self.drawn.emit("lineup", [d.x() * self.lineup_axes[0], d.y() * self.lineup_axes[1]])
+            return
         if self._handle_drag is not None and e.button() == Qt.LeftButton:
             self._handle_drag = None
             self.set_tool(self.tool)
@@ -790,17 +1066,25 @@ class Canvas(QGraphicsView):
             return
         if self._drag_start is not None and e.button() == Qt.LeftButton:
             s = self._drag_start
-            p = self._pt(e)
-            if e.modifiers() & Qt.ShiftModifier and self.tool in self.LINE_TOOLS:
-                p = self._snap(s, p)
+            p, _ = self._land(e)
             self._drag_start = None
             self._clear_rubber()
+            self._clear_hover()
             if self.tool == "origin":
-                q, _ = self.snapped_origin(p, bool(e.modifiers() & Qt.AltModifier))
-                self._clear_hover()
-                self.drawn.emit("origin", [q.x(), q.y()])
+                self.drawn.emit("origin", [p.x(), p.y()])
                 return
-            if (p - s).manhattanLength() < 4:
+            moved = (self._pt(e) - self._press).manhattanLength()
+            if moved < self.screen_px(5) and self.tool == "dimension":
+                # a click, not a drag: measure the edge or circle under the pointer
+                ft = self.snapper.feature_at(self._press.x(), self._press.y(), self.screen_px(8))
+                if ft is not None:
+                    (x1, y1), (x2, y2) = ft.pts
+                    dx, dy = abs(x2 - x1), abs(y2 - y1)
+                    kind = "d" if ft.kind == "circle" else "h" if dy < 0.02 * dx else "v" if dx < 0.02 * dy else "a"
+                    self.drawn.emit("dimension", Dimension(float(x1), float(y1), float(x2), float(y2), 0.0, kind))
+                return
+            if moved < self.screen_px(5) or (p - s).manhattanLength() < 1e-6 or (
+                    self.tool in ("crop", "detail_circle", "detail_boundary") and moved < 4):
                 return
             if self.tool == "dimension":
                 dx, dy = abs(p.x() - s.x()), abs(p.y() - s.y())
@@ -1433,6 +1717,10 @@ class MainWindow(QMainWindow):
 
         self.canvas = Canvas()
         self.canvas.drawn.connect(self.on_drawn)
+        self._frames = {}                       # drawing id -> layout.Frame, see _refresh_assist
+        self._fits = None                       # the current drawing's fitted outlines (pixels)
+        self._setup_scale = ""                  # origin setup: id of the base while it's asked for its scale
+        self._scale_asked = False
         self.preview = Preview3D()
         self.tabs = QTabWidget()
         self._origin_queue: list[str] = []     # drawings still waiting for their origin (setup mode)
@@ -1481,6 +1769,7 @@ class MainWindow(QMainWindow):
         self.statusBar().messageChanged.connect(lambda t: self.journal.add(t, P.journal_state(t)))
         P.Grain(central)
 
+        self._build_status_tools()
         self.outline_timer = QTimer(self, singleShot=True, interval=250)
         self.outline_timer.timeout.connect(self.refresh_outline)
         self.statusBar().showMessage("Add your drawings to start: File ▸ Add images.")
@@ -1517,6 +1806,7 @@ class MainWindow(QMainWindow):
             return a
 
         fm = self.menuBar().addMenu("&File")
+        fm.addAction(act("New project…", self.new_project, "Ctrl+N", "Start fresh: item size, grid and snapping"))
         for a in (act("Add images…", self.add_images, "Ctrl+I"), act("Open project…", self.open_dialog, "Ctrl+O")):
             fm.addAction(a)
         self.recent_menu = fm.addMenu("Open recent")
@@ -1559,6 +1849,27 @@ class MainWindow(QMainWindow):
         vm.addSeparator()
         vm.addAction(act("Focus mode", self.toggle_focus, "F11",
                          "Hide both side panels so the drawing or 3D view gets the whole window; again to bring them back"))
+        vm.addAction(act("Zoom to drawing", self.canvas.fit_all, "F", "Fit the drawing, and whatever is shown "
+                         "around it, in the window"))
+        vm.addSeparator()
+        self.aid_actions = {}
+        for key, text, sc, tip in (
+                ("grid", "Show grid", "G", "A grid in mm through the drawing's origin (needs a scale or dimension)"),
+                ("snap_lines", "Snap to drawing lines", "S", "Points land on corners, edges, centres, pen lines and "
+                 "the other view's edges. Hold Alt to place freely."),
+                ("snap_grid", "Snap to grid", "Shift+G", "Points land on the finest grid lines showing, unless "
+                 "a drawing line is closer. Hold Alt to place freely."),
+                ("magnifier", "Magnifier", "M", "A close-up by the pointer while you place points")):
+            a = QAction(text, self, checkable=True)
+            a.setShortcut(QKeySequence(sc))
+            a.setToolTip(f"{tip}  [{sc}]")
+            a.setChecked(str(_qsettings().value(f"aids/{key}", PREFS[key])).lower() == "true")
+            a.toggled.connect(lambda on, k=key: self._set_aid(k, on))
+            self.canvas.prefs[key] = a.isChecked()
+            self.aid_actions[key] = a
+            vm.addAction(a)
+        vm.addAction(act("Grid and snapping…", self.grid_settings))
+        vm.addSeparator()
         vm.addAction(act("Fold all settings boxes", lambda: self._fold_all(False)))
         vm.addAction(act("Open all settings boxes", lambda: self._fold_all(True)))
         vm.addSeparator()
@@ -1579,7 +1890,8 @@ class MainWindow(QMainWindow):
         self.addToolBar(Qt.LeftToolBarArea, tb2)
         for key, text, sc, tip in (
                 ("pan", "Pan / zoom", "1", "Drag to pan, wheel to zoom"),
-                ("dimension", "Dimension", "2", "Drag between two points, then type the size. Shift = snap straight."),
+                ("dimension", "Dimension", "2", "Drag between two points, or click a straight edge or circle, then "
+                 "type the size. Shift = keep level or upright, Alt = no snapping."),
                 ("diameter", "Ø", "3", "Diameter: drag across a circle edge to edge. Sets its width and height at once."),
                 ("radius", "R", "4", "Radius: drag from the centre to the edge"),
                 ("angle", "Angle", "5", "Angle: drag from the corner along the first arm, then click on the second arm"),
@@ -1587,6 +1899,11 @@ class MainWindow(QMainWindow):
                 ("origin", "Origin", "7", "Click the point in this drawing that is the model's 0,0,0 "
                  "(e.g. the ring's centre), the same point on every drawing, so the views and steps line up. "
                  "Snaps to hole centres and the outline's middle; hold Alt to place freely."),
+                ("scale", "Scale line", "K", "Drag across anything whose real size you know (a ruler in the photo, a "
+                 "scale bar, the whole item) and type that size. It scales the whole drawing evenly; dimensions "
+                 "then set exact sizes on top."),
+                ("lineup", "Line up", "L", "Drag the other drawing shown here until the two match; this drawing's "
+                 "origin follows. Arrow keys nudge, Shift+wheel changes this drawing's scale."),
                 ("axis", "Revolve axis", "8", "Sections only: drag the centre line to spin the profile around"),
                 ("section_line", "Section line", "9", "On a main view: drag the cutting line, then pick the "
                  "section drawing it belongs to. For around-the-ring sections drag from the centre outward."),
@@ -1679,6 +1996,11 @@ class MainWindow(QMainWindow):
         if views is None:
             geo = [v for v in self.project.views if v.kind in ("front", "side", "top", "section")]
             views = [v for v in geo if not v.origin] or geo
+        self._ensure_base()
+        self._scale_asked = False
+        self._setup_scale = ""
+        base = self.project.base_view()
+        views = sorted(views, key=lambda v: v is not base)      # the base first: the others refer to it
         self._origin_queue = [v.id for v in views if v.kind not in ("detail", "reference")]
         self._origin_n = len(self._origin_queue)
         self._origin_active = True
@@ -1699,25 +2021,41 @@ class MainWindow(QMainWindow):
         v = self.current
         active = bool(self._origin_queue) and v is not None and v.id in self._origin_queue
         self.origin_banner.setVisible(self._origin_active)
+        if self._setup_scale:
+            self.ob_text.setText(
+                "<b>Set the scale</b> of the base drawing<br>Drag across something you know the real size of (the "
+                "whole item, a ruler in the photo, one clear length) and type that size. The other drawings take "
+                "their scale from this one.")
+            self.ob_suggest.setEnabled(False)
+            self.ob_suggest.setText("Type a size")
+            self.ob_kind.setEnabled(False)
+            return
         if not self._origin_queue:
             return
         total = self._origin_total()
+        base = self.project.base_view()
+        self.ob_kind.setEnabled(True)
         if not active:
             self.ob_text.setText(f"<b>Set origins</b>: {len(self._origin_queue)} drawing(s) left. "
                                  "Pick one in the list, or press Done.")
             return
         done = total - len(self._origin_queue) + 1
+        sug = self._origin_suggestion()
+        sug_line = sug is not None and sug[2].startswith("line-up")
         fr = v.frame()
         axes = f" (right = +{fr[0]}, up = +{fr[1]})" if fr and v.kind != "reference" else ""
         self.ob_text.setText(
-            f"<b>Step 1 · Set origin</b> · drawing {done} of {total}: <i>{v.name or v.kind}</i>{axes}<br>"
+            f"<b>{'Base drawing' if v is base else 'Set origin'}</b> · drawing {done} of {total}: "
+            f"<i>{v.name or v.kind}</i>{axes}<br>"
+            + (f"It's shown lined up with <i>{base.name or base.kind}</i>, the base drawing. If the edges match, "
+               "press Enter. Otherwise click the origin here, or press L and drag the other drawing into place."
+               if sug_line else
             "Click the point that is the model's 0,0,0 on this drawing, the same physical point on every "
             "drawing (e.g. the ring's centre). Clicks snap to the outline's middle and hole centres; "
-            "hold Alt to place freely.")
+            "hold Alt to place freely."))
         self.ob_kind.blockSignals(True)
         self.ob_kind.setCurrentText(v.kind)
         self.ob_kind.blockSignals(False)
-        sug = self._origin_suggestion()
         self.ob_suggest.setEnabled(sug is not None)
         self.ob_suggest.setText(f"Use {sug[2]}" if sug else "Use suggested")
 
@@ -1726,7 +2064,15 @@ class MainWindow(QMainWindow):
         return self._origin_n
 
     def _origin_suggestion(self):
+        """(x, y, name) of the likeliest origin: where the base drawing puts it, else a centre."""
         pts = self.canvas.snap_points
+        v, base = self.current, self.project.base_view()
+        if v is not None and base is not None and v is not base and base.origin:
+            fv, fb = self._frames.get(v.id), self._frames.get(base.id)
+            if fv is not None and fb is not None:
+                at = aligned_origin(fv, fb, tuple(v.origin) if v.origin else pts[0][:2] if pts else None)
+                if at:
+                    return at[0], at[1], f"line-up with {base.name or base.kind}"
         return pts[0] if pts else None
 
     def _origin_kind_changed(self, kind: str):
@@ -1734,6 +2080,7 @@ class MainWindow(QMainWindow):
         if v is None or kind == v.kind:
             return
         self.f_kind.setCurrentText(kind)      # goes through on_props: undo, tree text, outline
+        self._ensure_base()
         if kind in ("detail", "reference") and v.id in self._origin_queue:
             self._origin_queue.remove(v.id)   # these don't need an origin
             self._origin_advance()
@@ -1741,6 +2088,8 @@ class MainWindow(QMainWindow):
         self._update_origin_banner()
 
     def _origin_use_suggested(self):
+        if self._setup_scale:
+            return
         sug = self._origin_suggestion()
         if sug is None:
             self.statusBar().showMessage("No outline found yet to suggest a point; click the origin instead.", 5000)
@@ -1748,12 +2097,29 @@ class MainWindow(QMainWindow):
         self.on_drawn("origin", [sug[0], sug[1]])
 
     def _origin_skip(self):
+        if self._setup_scale:
+            self._end_setup_scale()
+            return
         v = self.current
         if v is not None and v.id in self._origin_queue:
             self._origin_queue.remove(v.id)
         self._origin_advance()
 
+    def _end_setup_scale(self):
+        self._setup_scale = ""
+        self._refresh_assist()
+        self._origin_advance()
+
     def _origin_advance(self):
+        base = self.project.base_view()
+        if self._origin_active and not self._scale_asked and base is not None and base.origin \
+                and self.current is base and not any(v.dimensions or v.px_scale() for v in self.project.views):
+            self._scale_asked = True
+            self._setup_scale = base.id
+            self.tool_actions["scale"].setChecked(True)
+            self.canvas.set_tool("scale")
+            self._update_origin_banner()
+            return
         if self._origin_queue:
             self._origin_goto(self._origin_queue[0])
         else:
@@ -1762,6 +2128,7 @@ class MainWindow(QMainWindow):
     def _origin_finish(self):
         was = self._origin_active
         self._origin_active = False
+        self._setup_scale = ""
         self._origin_queue = []
         self._origin_n = 0
         self.origin_banner.setVisible(False)
@@ -2102,6 +2469,7 @@ class MainWindow(QMainWindow):
         f.addRow(row)
         lay.addWidget(box)
 
+        lay.addWidget(self._build_lineup_box())
         dbox = CollapsibleBox(P.nameplate("Dimensions, mm", "Размеры"), "dims")
         dl = QVBoxLayout(dbox)
         self.dim_table = QTableWidget(0, 3)
@@ -2120,7 +2488,14 @@ class MainWindow(QMainWindow):
         brow.addWidget(b_edit)
         brow.addWidget(b_del)
         dl.addLayout(brow)
-        hint = QLabel("Dimension / Ø / R / Angle tools: drag on the drawing and type the real size. "
+        orow = QHBoxLayout()
+        for text, axis in (("Overall width", 0), ("Overall height", 1)):
+            b = QPushButton(text)
+            b.setToolTip("Add a dimension across the whole outline, edge to edge")
+            b.clicked.connect(lambda _=False, a=axis: self.overall_dimension(a))
+            orow.addWidget(b)
+        dl.addLayout(orow)
+        hint = QLabel("Dimension tool: drag between two points, or click an edge or circle, and type the real size. "
                       "Every dimension is met exactly; the drawing fills in the rest. Angles fix the "
                       "proportions of a direction that has no length dimension.")
         hint.setWordWrap(True)
@@ -2529,6 +2904,291 @@ class MainWindow(QMainWindow):
         self._refresh_reliefs()
         self._mark_dirty()
 
+    # ---- scale, line-up, grid and snapping
+    def _build_lineup_box(self) -> QWidget:
+        box = CollapsibleBox(P.nameplate("Scale and line-up", "Масштаб"), "lineup")
+        f = QFormLayout(box)
+        self.l_info = QLabel()
+        self.l_info.setWordWrap(True)
+        f.addRow(self.l_info)
+        row = QHBoxLayout()
+        self.l_base = QPushButton("Make base")
+        self.l_base.setToolTip("The base drawing's origin and scale are the reference: the other drawings take\n"
+                               "theirs from it unless you give them their own")
+        self.l_base.clicked.connect(self.make_base)
+        self.l_scale = QPushButton("Scale line")
+        self.l_scale.setToolTip("Drag across something of known size on this drawing and type that size  [K]")
+        self.l_scale.clicked.connect(lambda: self.tool_actions["scale"].trigger())
+        self.l_clear = QPushButton("Clear scale")
+        self.l_clear.setToolTip("Drop this drawing's own scale, so it follows the base drawing again")
+        self.l_clear.clicked.connect(self.clear_scale)
+        for b in (self.l_base, self.l_scale, self.l_clear):
+            row.addWidget(b)
+        f.addRow(row)
+        self.l_show = QComboBox()
+        self.l_show.setToolTip("Another drawing shown on this one, to scale, with its edges carried across")
+        self.l_show.activated.connect(lambda _i: self._overlay_changed())
+        self.l_place = QComboBox()
+        self.l_place.addItems(["beside", "on top"])
+        self.l_place.setToolTip("beside: laid out like a drafting sheet, edges running across from view to view\n"
+                                "on top: straight over this drawing\n(views of the same plane always go on top)")
+        self.l_place.activated.connect(lambda _i: self._overlay_changed())
+        self.l_opacity = QSlider(Qt.Horizontal)
+        self.l_opacity.setRange(5, 100)
+        self.l_opacity.setValue(45)
+        self.l_opacity.valueChanged.connect(self._ghost_opacity)
+        f.addRow("Show over it", self.l_show)
+        f.addRow("Placed", self.l_place)
+        f.addRow("Strength", self.l_opacity)
+        self.l_match = QLabel()
+        self.l_match.setWordWrap(True)
+        f.addRow(self.l_match)
+        self.l_auto = QPushButton("Line up with base")
+        self.l_auto.setToolTip("Match this drawing's outline to the base drawing's along the axes both show")
+        self.l_auto.clicked.connect(self.line_up)
+        f.addRow(self.l_auto)
+        self._overlay = "base"          # "base", "off", "all" or a drawing's id
+        return box
+
+    def _build_status_tools(self):
+        """Grid and snap switches at the right end of the status bar, with the pointer's position."""
+        bar = self.statusBar()
+        self.pos_label = QLabel()
+        self.pos_label.setMinimumWidth(210)
+        self.canvas.readout.connect(self.pos_label.setText)
+        bar.addPermanentWidget(self.pos_label)
+        self.grid_btn = QPushButton("Grid…")
+        self.grid_btn.setToolTip("Grid spacing, subdivisions and snapping")
+        self.grid_btn.clicked.connect(self.grid_settings)
+        for key, text in (("snap_lines", "Snap lines"), ("snap_grid", "Snap grid"), ("grid", "Grid"),
+                          ("magnifier", "Magnifier")):
+            b = QToolButton()
+            b.setDefaultAction(self.aid_actions[key])
+            b.setText(text)
+            b.setToolButtonStyle(Qt.ToolButtonTextOnly)
+            bar.addPermanentWidget(b)
+            self.aid_actions[key].setIconText(text)
+        bar.addPermanentWidget(self.grid_btn)
+
+    def _set_aid(self, key: str, on: bool):
+        self.canvas.prefs[key] = on
+        _qsettings().setValue(f"aids/{key}", on)
+        self.canvas.magnifier.hide()
+        self.canvas.viewport().update()
+        if on and key in ("grid", "snap_grid") and self.current is not None and (
+                self.canvas.frame is None or self.canvas.frame.provisional):
+            self.statusBar().showMessage("The grid appears once a scale line or dimension gives the drawing a size.", 6000)
+
+    def _ensure_base(self):
+        """Pick a base drawing for a project that has none yet: the first front, side or top view."""
+        if self.project.base_view() is None:
+            views = [v for v in self.project.views if v.use_in_model]
+            pick = next((v for k in (("front",), ("side", "top"), ("section",)) for v in views if v.kind in k), None)
+            self.project.base = pick.id if pick else ""
+
+    def make_base(self):
+        v = self.current
+        if v is None:
+            return
+        self.project.base = v.id
+        self._mark_dirty()
+        self._refresh_tree()
+        self.statusBar().showMessage(f"{v.name or v.kind} is the base drawing: the others take their scale and "
+                                     "place from it.", 6000)
+
+    def clear_scale(self):
+        self._set_and_refresh(scale=0.0, scale_line=None)
+
+    def _ghost_opacity(self, n: int):
+        self.canvas.ghost_opacity = n / 100
+        self.canvas.draw_ghosts()
+
+    def _overlay_changed(self):
+        self._overlay = self.l_show.currentData()
+        self._refresh_assist()
+
+    def _overlay_refs(self) -> list[View]:
+        v, base = self.current, self.project.base_view()
+        if v is None or self._overlay == "off":
+            return []
+        if self._overlay == "all":
+            st = self.project.step_of(v)
+            out = [w for w in self.project.views if w is not v and (self.project.step_of(w) is st or w is base)]
+            return sorted(out, key=lambda w: w is not base)
+        w = base if self._overlay == "base" else self.project.view_by_id(self._overlay)
+        return [w] if w is not None and w is not v else []
+
+    def _refresh_assist(self):
+        """Bring everything that depends on sizes and places up to date for the drawing on screen: its
+        mm frame (grid, rulers, read-outs), what points snap to, and the drawings shown over it."""
+        c, v = self.canvas, self.current
+        try:
+            self._frames = frames(self.project)
+        except Exception as ex:           # an aid must never take the drawing down with it
+            self._frames = {}
+            self.statusBar().showMessage(f"Couldn't line up the drawings: {ex}", 6000)
+        c.frame = self._frames.get(v.id) if v is not None else None
+        c.grid_mm = grid_step(self.project, self._frames)
+        c.grid_sub = self.project.workspace.subdivisions
+        c.refs = []
+        if v is not None and c.image_item is not None:
+            gray = cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE)
+            if gray is not None:
+                c.snapper.set_ink(*view_ink(v, gray))
+            pts = [p for p in c.snap_points]
+            if v.origin:
+                pts.append((*v.origin, "origin"))
+            c.snapper.set_curves(self._fits, pts)
+        place = self.l_place.currentText()
+        matches = []
+        if c.frame is not None:
+            for w in self._overlay_refs():
+                fr = self._frames.get(w.id)
+                if fr is None or not shared_axes(c.frame, fr):
+                    continue
+                g = ghost(c.frame, fr, place)
+                if g is not None:
+                    c.refs.append((fr, g, guides(c.frame, fr)))
+            if c.refs:
+                matches = compare(c.frame, c.refs[0][0])
+        c.snapper.guides = c.refs[0][2] if c.refs else []
+        first = c.refs[0][0] if c.refs else None
+        axes = {i for _, i, _ in shared_axes(c.frame, first)} if first else set()
+        base = self.project.base_view()
+        c.lineup_axes = (0 in axes and v is not base, 1 in axes and v is not base)
+        c.draw_ghosts()
+        if c.refs and not c.zoomed:
+            c.fit_all()
+        c.viewport().update()
+        self._sync_lineup(matches, first)
+        self._update_origin_banner()
+
+    def _sync_lineup(self, matches, first):
+        v, base, fr = self.current, self.project.base_view(), self.canvas.frame
+        self.l_show.blockSignals(True)
+        self.l_show.clear()
+        self.l_show.addItem("Base drawing" + (f" ({base.name or base.kind})" if base else " (none)"), "base")
+        self.l_show.addItem("Nothing", "off")
+        self.l_show.addItem("All of this step (sheet)", "all")
+        for w in self.project.views:
+            if w is not v and w.id in self._frames:
+                self.l_show.addItem(w.name or os.path.basename(w.image_path), w.id)
+        i = self.l_show.findData(self._overlay)
+        self.l_show.setCurrentIndex(i if i >= 0 else 0)
+        self.l_show.blockSignals(False)
+        if v is None:
+            return
+        self.l_base.setEnabled(v is not base and v.kind in ("front", "side", "top", "section"))
+        self.l_clear.setEnabled(v.px_scale() > 0)
+        self.l_auto.setEnabled(fr is not None and base is not None and v is not base and base.id in self._frames)
+        if fr is None:
+            self.l_info.setText("Not lined up: no outline found, or this kind of drawing isn't placed in the model.")
+        else:
+            sx, sy = fr.mm_per_px()
+            size = f"{fr.hi[0] - fr.lo[0]:.4g} x {fr.hi[1] - fr.lo[1]:.4g} mm"
+            how = ("its scale line" if v.scale_line else "its own scale" if v.scale > 0 else
+                   "its dimensions" if any(d.orient != "ang" for d in v.dimensions) else
+                   "the base drawing" if base is not None and v is not base else "the other drawings")
+            self.l_info.setText(
+                ("<b>Base drawing.</b> " if v is base else "") +
+                ("No size yet: draw a Scale line or a dimension on the base drawing." if fr.provisional else
+                 f"{size}, sized by {how} ({(sx + sy) / 2:.4g} mm per pixel)."))
+        if first is None:
+            self.l_match.setText("")
+        elif not matches:
+            self.l_match.setText("These two share an axis, but not a full outline to compare.")
+        else:
+            good = all(m.ok() for m in matches)
+            self.l_match.setText(f"<span style='color:{P.C['go' if good else 'caution']}'>"
+                                 + "<br>".join(m.text() for m in matches) + "</span>")
+
+    def line_up(self):
+        v, base = self.current, self.project.base_view()
+        if v is None or base is None or v is base:
+            return
+        if v.scale > 0:
+            v.scale = 0.0                    # a scale typed or wheeled by hand gives way; a scale line stays
+            self._frames = frames(self.project)
+        fv, fb = self._frames.get(v.id), self._frames.get(base.id)
+        pts = self.canvas.snap_points
+        at = aligned_origin(fv, fb, tuple(v.origin) if v.origin else pts[0][:2] if pts else None) \
+            if fv is not None and fb is not None else None
+        if at is None:
+            self.statusBar().showMessage("These two drawings have no outline edge in common to match.", 5000)
+            return
+        self._set_and_refresh(origin=at)
+        self._after_origin(v)
+
+    def _after_origin(self, v: View):
+        it = self.tree.currentItem()
+        if it:
+            it.setText(0, self._view_text(v))
+
+    def _drag_lineup(self, delta):
+        v, fr = self.current, self.canvas.frame
+        if v is None or fr is None:
+            return
+        o = v.origin or [float(x) for x in fr.to_px([[0.0, 0.0]])[0]]
+        self._set_and_refresh(origin=[o[0] + delta[0], o[1] + delta[1]])
+        self._after_origin(v)
+        self._refresh_assist()
+
+    def _scale_lineup(self, factor: float):
+        v, fr = self.current, self.canvas.frame
+        if v is None or fr is None or fr.provisional or v is self.project.base_view():
+            return
+        if any(d.orient != "ang" for d in v.dimensions):
+            self.statusBar().showMessage("This drawing's dimensions set its scale. Change those instead.", 5000)
+            return
+        sx, sy = fr.mm_per_px()
+        if v.origin is None:
+            v.origin = [float(x) for x in fr.to_px([[0.0, 0.0]])[0]]
+        self._set_and_refresh(scale=(sx + sy) / 2 * factor, scale_line=None)
+        self._refresh_assist()
+
+    def grid_settings(self):
+        dlg = ProjectDialog(self, self.project.workspace, self.canvas.prefs, new=False)
+        if dlg.exec() == QDialog.Accepted:
+            self._apply_project_dialog(dlg)
+            self._mark_dirty()
+            self._refresh_assist()
+
+    def _apply_project_dialog(self, dlg):
+        dlg.apply(self.project.workspace)
+        for k, on in dlg.prefs().items():
+            self.aid_actions[k].setChecked(on)
+
+    def new_project(self):
+        if not self._ok_to_leave():
+            return
+        dlg = ProjectDialog(self, Project().workspace, self.canvas.prefs, new=True)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        p = Project()
+        self._show_project(p)
+        self._apply_project_dialog(dlg)
+        if p.workspace.item_size > 0:
+            p.settings.stl_tolerance = accuracy_for(p.workspace.item_size)
+        self._reset_history()
+        self.statusBar().showMessage("New project. Add the drawings; the first one becomes the base drawing.")
+        self.add_images()
+
+    def overall_dimension(self, axis: int):
+        """A dimension across the whole outline: axis 0 = width, 1 = height."""
+        if not self._fits:
+            self.statusBar().showMessage("No outline found to measure across yet.", 4000)
+            return
+        pts = np.concatenate([sg.pts for segs in self._fits for sg in segs])
+        lo, hi = pts.min(0), pts.max(0)
+        off = 0.05 * float((hi - lo).max())
+        if axis == 0:
+            y = float(hi[1] + off)
+            d = Dimension(float(lo[0]), y, float(hi[0]), y, 0.0, "h", "width")
+        else:
+            x = float(hi[0] + off)
+            d = Dimension(x, float(lo[1]), x, float(hi[1]), 0.0, "v", "height")
+        self.on_dimension_added(d)
+
     def _set_panel_enabled(self, on: bool):
         if hasattr(self, "side"):
             self.side.setEnabled(on)
@@ -2629,6 +3289,7 @@ class MainWindow(QMainWindow):
         """The Petrel logo's menu: start something, or pick up a recent project."""
         m = self.home_menu
         m.clear()
+        m.addAction("New project…", self.new_project)
         m.addAction("Add images…", self.add_images)
         m.addAction("Open project…", self.open_dialog)
         m.addSeparator()
@@ -2656,6 +3317,8 @@ class MainWindow(QMainWindow):
             extra = " (station from line)" if v.parent and v.marker else f" @ {v.station:g}{'°' if v.axis else ' mm'}"
         if v.kind in ("front", "side", "top", "section"):
             extra += "  ⊕" if v.origin else "  (no origin)"
+        if v.id == self.project.base:
+            extra += "  base"
         return f"{v.name or os.path.basename(v.image_path)}\n[{v.kind}]{extra}"
 
     def _refresh_tree(self):
@@ -2866,6 +3529,7 @@ class MainWindow(QMainWindow):
         st = self.current_step
         first = None
         new_views = []
+        fresh = not self.project.views      # older projects without a base drawing stay as they are
         for i, fpath in enumerate(files):
             base = os.path.splitext(os.path.basename(fpath))[0].lower()
             kind = next((k for k in VIEW_KINDS if k in base), None)
@@ -2876,6 +3540,8 @@ class MainWindow(QMainWindow):
             self.project.views.append(v)
             new_views.append(v)
             first = first or v
+        if fresh:
+            self._ensure_base()
         self._cur_view = first.id
         self._mark_dirty()
         self._refresh_tree()
@@ -2895,10 +3561,18 @@ class MainWindow(QMainWindow):
             if path.lower().endswith(".sketchcad"):     # one-file project (from the iPad version)
                 from .bundle import open_bundle
                 path = open_bundle(path)
-            self.project = Project.load(path)
+            project = Project.load(path)
         except Exception as ex:
             QMessageBox.critical(self, "Open failed", str(ex))
             return
+        self._show_project(project)
+        self._add_recent(path)
+
+    def _show_project(self, project: Project):
+        self._origin_finish()
+        self._frames = {}
+        self._overlay = "base"
+        self.project = project
         self.dirty = False
         self.shape = None
         self.relief_mesh = None
@@ -2908,7 +3582,6 @@ class MainWindow(QMainWindow):
         self._cur_view = self.project.views[0].id if self.project.views else None
         self._cur_step = self.project.steps[0].id
         self._reset_history()
-        self._add_recent(path)
         self._refresh_tree()
         self._update_title()
 
@@ -2954,6 +3627,9 @@ class MainWindow(QMainWindow):
         for c in self.project.children(v):
             c.parent, c.marker = None, None
         self.project.views.remove(v)
+        if self.project.base == v.id:
+            self.project.base = ""
+            self._ensure_base()
         self._cur_view = None
         self._cur_step = self.project.step_of(v).id if v.step else self.project.steps[0].id
         self._mark_dirty()
@@ -3131,6 +3807,11 @@ class MainWindow(QMainWindow):
         return pts
 
     def refresh_outline(self):
+        self._fits = None
+        self._read_outline()
+        self._refresh_assist()
+
+    def _read_outline(self):
         v = self.current
         if v is not None and v.kind == "path":
             self._show_path(v)
@@ -3154,18 +3835,18 @@ class MainWindow(QMainWindow):
             if self.canvas.tool == "origin":
                 self.canvas.redraw_overlays()
             self._update_origin_banner()
+            fitted = []
+            scale = self._approx_mm_per_px(v)
+            mode = v.fit if v.smooth else "lines"
+            for o in ols:
+                for poly in [o.outer] + o.holes:
+                    fitted.append(fit_outline(poly, mode, v.smoothing, v.corner_angle, scale=scale,
+                                              snap=v.snap))
+            self._fits = fitted
             if not self.show_outline.isChecked():
                 return
             self.canvas.set_outline(mask)
-            fitted = []
-            if self.show_fit.isChecked():
-                scale = self._approx_mm_per_px(v)
-                mode = v.fit if v.smooth else "lines"
-                for o in ols:
-                    for poly in [o.outer] + o.holes:
-                        fitted.append(fit_outline(poly, mode, v.smoothing, v.corner_angle, scale=scale,
-                                                  snap=v.snap))
-            self.canvas.set_fit(fitted)
+            self.canvas.set_fit(fitted if self.show_fit.isChecked() else None)
             self.statusBar().showMessage(
                 f"{v.name or v.kind}: {n} closed shape(s) found." if n else
                 f"{v.name or v.kind}: no closed outline found. Try Crop, Close gaps or Ink threshold.", 6000)
@@ -3212,6 +3893,11 @@ class MainWindow(QMainWindow):
             "(station 0 %); stations run " + ("clockwise." if closed else "from there to the other end."), 6000)
 
     def _approx_mm_per_px(self, v: View) -> float:
+        if v.px_scale() > 0 and not v.dimensions:
+            return v.px_scale()
+        fr = self._frames.get(v.id)
+        if fr is not None and not fr.provisional and not v.dimensions:
+            return sum(fr.mm_per_px()) / 2
         hints = [d.value / d.pixel_length() for d in v.dimensions if d.pixel_length() > 0]
         if not hints:
             hints = [d.value / d.pixel_length() for w in self.project.views for d in w.dimensions
@@ -3258,7 +3944,14 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Origin set on {v.name or v.kind}: its outline is placed relative to it.", 5000)
             if v.id in self._origin_queue:
                 self._origin_queue.remove(v.id)
+                self._refresh_assist()
                 QTimer.singleShot(250, self._origin_advance)    # a moment to see where it landed
+        elif tool == "scale":
+            self._ask_scale(data)
+        elif tool == "lineup":
+            self._drag_lineup(data)
+        elif tool == "lineup_scale":
+            self._scale_lineup(data)
         elif tool == "axis":
             if v.kind != "section":
                 QMessageBox.information(self, "Revolve axis",
@@ -3324,16 +4017,62 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Linked {child.name or want} to {parent.name or parent.kind}. {hint}", 8000)
 
     def on_dimension_added(self, d: Dimension):
+        """A new dimension: its size is typed right on the drawing (… opens the full dialog)."""
         v = self.current
         if not v:
             return
-        dlg = DimensionDialog(self, d)
-        if dlg.exec() != QDialog.Accepted:
-            return
-        dlg.apply(d)
-        v.dimensions.append(d)
-        self._mark_dirty()
-        self._refresh_dims()
+        c = self.canvas
+
+        def keep():
+            if v not in self.project.views:
+                return
+            v.dimensions.append(d)
+            self._mark_dirty()
+            self._refresh_dims()
+            c.redraw_overlays()
+            self.outline_timer.start()
+
+        def typed(value, kind, label):
+            d.value, d.orient, d.label = value, kind, label or d.label
+            keep()
+
+        def dialog():
+            d.value = c.measure(d) or 0.0
+            dlg = DimensionDialog(self, d)
+            if dlg.exec() == QDialog.Accepted:
+                dlg.apply(d)
+                keep()
+
+        kinds = {"h": "↔ width", "v": "↕ height", "a": "⤢ along"}
+        if d.orient not in kinds:
+            kinds = {d.orient: DIM_NAMES[d.orient]}
+        elif d.y1 == d.y2 or d.x1 == d.x2:      # level or upright: along is the same thing
+            kinds = {d.orient: kinds[d.orient]}
+        c.type_size(QPointF((d.x1 + d.x2) / 2, (d.y1 + d.y2) / 2), kinds, d.orient, c.measure(d),
+                    typed_ring_size, typed, dialog)
+        c.pending_dim = d
+        c.redraw_overlays()
+
+    def _ask_scale(self, line):
+        v = self.current
+        x1, y1, x2, y2 = line
+        d = Dimension(x1, y1, x2, y2, 0.0, "a", "scale")
+
+        def typed(value, _kind, _label):
+            if v not in self.project.views:
+                return
+            v.scale_line, v.scale = [float(x) for x in line] + [float(value)], 0.0
+            self._mark_dirty()
+            self.canvas.redraw_overlays()
+            self.outline_timer.start()
+            what = "the other drawings follow it" if v is self.project.base_view() else "this drawing only"
+            self.statusBar().showMessage(f"Scale set: {v.px_scale():.4g} mm per pixel ({what}).", 6000)
+            if self._setup_scale:
+                self._end_setup_scale()
+
+        self.canvas.type_size(QPointF((x1 + x2) / 2, (y1 + y2) / 2), None, "a", self.canvas.measure(d),
+                              typed_ring_size, typed)
+        self.canvas.pending_dim = d
         self.canvas.redraw_overlays()
 
     def _refresh_dims(self):
@@ -3366,6 +4105,7 @@ class MainWindow(QMainWindow):
             self._mark_dirty()
             self._refresh_dims()
             self.canvas.redraw_overlays()
+            self.outline_timer.start()
 
     def delete_dimension(self):
         v = self.current
@@ -3376,6 +4116,7 @@ class MainWindow(QMainWindow):
             self._mark_dirty()
             self._refresh_dims()
             self.canvas.redraw_overlays()
+            self.outline_timer.start()
 
     def keyPressEvent(self, e):
         if e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.dim_table.hasFocus():
@@ -3646,17 +4387,24 @@ class MainWindow(QMainWindow):
         st.setValue("preview/split_h", self.preview.mid_split.saveState())
         st.setValue("preview/split_v", self.preview.v_split.saveState())
 
-    def closeEvent(self, e):
-        self._save_layout()
+    def _ok_to_leave(self) -> bool:
+        """Offer to save unsaved work; False = stay."""
         if self.dirty and self.project.views:
-            r = QMessageBox.question(self, "Unsaved changes", "Save the project before closing?",
+            r = QMessageBox.question(self, "Unsaved changes", "Save the project first?",
                                      QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel)
             if r == QMessageBox.Cancel:
-                e.ignore()
-                return
+                return False
             if r == QMessageBox.Save:
                 self.save()
-        e.accept()
+                return not self.dirty           # still unsaved: the file dialog was cancelled
+        return True
+
+    def closeEvent(self, e):
+        self._save_layout()
+        if self._ok_to_leave():
+            e.accept()
+        else:
+            e.ignore()
 
 
 # SketchCAD's own rules on top of the PETREL base stylesheet

@@ -86,6 +86,8 @@ input[type=range] { width: 128px; accent-color: var(--amber); }
 .vec { display: flex; gap: 4px; } .vec input { width: 58px; }
 label.f.wide { flex-wrap: wrap; }
 .dim { display: flex; align-items: center; gap: 6px; } .dim button:first-child { flex: 1; text-align: left; font-family: "IBM Plex Mono", ui-monospace, Menlo, monospace; }
+.match { margin: 6px 0; padding-left: 8px; border-left: 3px solid var(--caution); } .match.ok { border-color: var(--go); }
+#dlg input.size { width: 180px; }
 .note { color: var(--label); font-size: 14px; margin: 6px 0; }
 dialog { max-width: min(460px, 94vw); max-height: 88dvh; overflow: auto; color: var(--bone); background: var(--panel); border: 1px solid var(--cockpit); border-radius: 4px; padding: 16px; }
 dialog::backdrop { background: rgba(6,9,9,.65); }
@@ -101,6 +103,8 @@ dialog .list button { display: block; width: 100%; text-align: left; margin-bott
   body { grid: "head" auto "main" 1fr "foot" auto / 1fr; }
   header { padding: 4px; gap: 2px; }
   header h1 { display: none; }
+  #bar { flex-wrap: nowrap; overflow-x: auto; left: 0; right: 0; padding: 0 8px; pointer-events: auto; scrollbar-width: none; }
+  #bar > button { flex: none; }
   header nav button { padding: 0 8px; }
   footer { grid-area: foot; display: flex; gap: 6px; padding: 6px 8px; border-top: 1px solid var(--rule); }
   footer button { flex: 1; }

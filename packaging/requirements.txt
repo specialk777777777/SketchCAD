@@ -1,0 +1,20 @@
+# What goes into the packaged Linux and Windows apps, pinned. Installed with --no-deps: CadQuery's
+# VTK, CasADi, NLopt and Trame are left out on purpose (see sketchcad/lite.py).
+cadquery==2.8.0
+cadquery-ocp-novtk==7.9.3.1.1
+ezdxf==1.4.5
+fonttools==4.69.1
+multimethod==1.12
+path==17.1.1
+pyparsing==3.3.4
+runtype==0.5.3
+typing_extensions==4.16.0
+typish==1.9.3
+numpy==2.5.5
+scipy==1.18.1
+opencv-python-headless==5.1.0.95
+manifold3d==4.0.0
+PySide6_Essentials==6.12.1
+shiboken6==6.12.1
+pyqtgraph==0.14.0
+PyOpenGL==4.0.0

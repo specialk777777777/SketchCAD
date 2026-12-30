@@ -18,7 +18,8 @@ import numpy as np  # noqa: E402
 from sketchcad import model as M  # noqa: E402
 from sketchcad.bundle import save_bundle, unpack_bundle  # noqa: E402
 from sketchcad.lighting import BACKGROUNDS, METALS, PRESETS, Lighting, weight_grams  # noqa: E402
-from sketchcad.model import Dimension, PrintSettings, Project, Relief, Settings, Step, View  # noqa: E402
+from sketchcad.model import (BASE_KINDS, Dimension, PrintSettings, Project, Relief, Settings, Step, View,  # noqa: E402
+                             Workspace)
 from sketchcad.puff import PUFF_PROFILES, PUFF_SIDES  # noqa: E402
 from sketchcad.finishing import HOLLOW_OPEN  # noqa: E402
 
@@ -136,6 +137,11 @@ def schema() -> dict:
         _f("stl_tolerance", "STL accuracy (mm)", "number", min=0.001, max=1),
         _f("min_area_frac", "Ignore specks below (fraction of image)", "number", min=0, max=0.2),
     ])]
+    work = [dict(title="Grid", fields=[
+        _f("grid", "Grid lines every (mm, 0 = auto)", "number", min=0),
+        _f("subdivisions", "Subdivisions", "int", min=1, max=20),
+        _f("item_size", "Item size, roughly (mm)", "number", min=0),
+    ])]
     prn = [dict(title="Printing", fields=[
         _choice("orient", "Which way up", M.PRINT_ORIENTS),
         _f("shrink_pct", "Casting shrinkage (%)", "number", min=0, max=20),
@@ -143,9 +149,10 @@ def schema() -> dict:
         _f("on_plate", "Put on the build plate", "bool"),
     ])]
     return dict(
-        view=_with_new_fields(view, View, ("image_path", "id", "smooth")),
+        view=_with_new_fields(view, View, ("image_path", "id", "smooth", "scale")),
         step=_with_new_fields(step, Step, ("id",)),
         relief=_with_new_fields(relief, Relief, ("image_path", "id", "x", "y", "applied", "opacity")),
+        workspace=_with_new_fields(work, Workspace, ()),
         settings=_with_new_fields(settings, Settings, ()),
         print=_with_new_fields(prn, PrintSettings, ("format",)),
         metals={k: list(c) for k, (c, _d) in METALS.items()}, presets=PRESETS, backgrounds=BACKGROUNDS,
@@ -266,8 +273,27 @@ def add_view(name: str, data, step: str = "", kind: str = "") -> dict:
     generic = base.lower().startswith(("image", "img", "photo")) or not base
     v = View(p, kind, kind.capitalize() if generic else base, step=st.id)
     S.project.views.append(v)
+    if len(S.project.views) == 1:
+        _ensure_base()
     S.changed()
     return dict(state=state(), id=v.id)
+
+
+def _ensure_base():
+    """The first drawing that can be one becomes the base drawing, as in the desktop app."""
+    if S.project.base_view() is None:
+        views = [v for v in S.project.views if v.use_in_model]
+        v = next((v for k in (("front",), ("side", "top"), ("section",)) for v in views if v.kind in k), None)
+        S.project.base = v.id if v else ""
+
+
+def set_base(vid: str) -> dict:
+    v = _view(vid)
+    if v.kind not in BASE_KINDS or not v.use_in_model:
+        raise ValueError("The base drawing has to be a front, side, top or section that the model uses.")
+    S.project.base = v.id
+    S.changed()
+    return state()
 
 
 def patch(target: str, ident: str, fields: dict) -> dict:
@@ -279,7 +305,10 @@ def patch(target: str, ident: str, fields: dict) -> dict:
     elif target == "relief":
         obj = _relief(ident)
     else:
-        obj = {"settings": S.project.settings, "print": S.project.print}[target]
+        obj = {"settings": S.project.settings, "print": S.project.print, "workspace": S.project.workspace}[target]
+        if target == "workspace" and fields.get("item_size", 0) > 0:
+            from sketchcad.layout import accuracy_for
+            S.project.settings.stl_tolerance = accuracy_for(fields["item_size"])
     for k, val in fields.items():
         if k not in type(obj).__dataclass_fields__ or k in ("id", "image_path"):
             raise ValueError(f"Unknown setting {k}")
@@ -307,6 +336,9 @@ def _relief(ident: str) -> Relief:
 def remove_view(vid: str) -> dict:
     v = _view(vid)
     S.project.views.remove(v)
+    if S.project.base == vid:
+        S.project.base = ""
+        _ensure_base()
     for c in S.project.views:
         if c.parent == vid:
             c.parent, c.marker = None, None
@@ -376,17 +408,26 @@ def _thin(p: np.ndarray, n: int = 1500) -> list:
 
 
 def outline(vid: str) -> dict:
-    """What the program reads in a drawing: outline and holes, the fitted curves, and the points a
-    marker can snap to. All in the drawing's own pixels."""
+    """What the program reads in a drawing: outline and holes, the fitted curves, and what a point
+    can snap to or measure. All in the drawing's own pixels."""
     from sketchcad.curves import fit_outline, segments_to_polyline
     from sketchcad.geometry import view_mask
-    from sketchcad.silhouette import outlines
+    from sketchcad.silhouette import outlines, view_ink
+    from sketchcad.snapping import SnapEngine
     v = _view(vid)
-    out = dict(id=vid, shapes=[], fitted=[], snaps=[], message="", closed=True)
+    out = dict(id=vid, shapes=[], fitted=[], snaps=[], features=[], ridge=[], message="", closed=True)
+    gray = cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE)
+    eng = SnapEngine()
+    ink, f = view_ink(v, gray)
+    eng.set_ink(ink, f)
+    if eng._ridge is not None:             # the middle of every pen line, thinned to what a finger can tell apart
+        ys, xs = np.nonzero(eng._ridge)
+        k = max(1, len(xs) // 12000)
+        out["ridge"] = np.round(np.stack([xs[::k], ys[::k]], 1) / f, 1).tolist()
     if v.kind == "path":
         from sketchcad.sweep import SweepError, path_lines
         try:
-            pts, closed, rails = path_lines(v, cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE))
+            pts, closed, rails = path_lines(v, gray)
         except SweepError as ex:
             return dict(out, message=str(ex))
         out["fitted"] = [_thin(p) for p in [pts] + list(rails or [])]
@@ -395,34 +436,105 @@ def outline(vid: str) -> dict:
         return out
     if v.kind not in OUTLINE_KINDS:
         return out
-    gray = cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE)
     mask, _ = view_mask(v, gray, S.project)
     ols = outlines(mask, S.project.settings.min_area_frac)
     out["message"] = (f"{len(ols)} closed shape{'s' if len(ols) != 1 else ''} found" if ols else
                       "No closed outline found. Try Crop, Close gaps or Ink threshold.")
     hints = [d.value / d.pixel_length() for w in [v] + S.project.views for d in w.dimensions
              if d.pixel_length() > 0 and d.value > 0]
-    scale = float(np.median(hints)) if hints else 0.05
+    scale = v.px_scale() or (float(np.median(hints)) if hints else 0.05)
 
     def middle(p, name):
         lo, hi = p.min(0), p.max(0)
         return [float(lo[0] + hi[0]) / 2, float(lo[1] + hi[1]) / 2, name]
 
+    fits = []
     for o in ols:
         out["shapes"].append([_thin(o.outer)] + [_thin(h) for h in o.holes])
         for poly in [o.outer] + list(o.holes):
-            segs = fit_outline(poly, v.fit if v.smooth else "lines", v.smoothing, v.corner_angle, scale=scale,
-                               snap=v.snap)
-            out["fitted"].append(_thin(segments_to_polyline(segs)))
-            if len(segs) > 1:
-                out["snaps"] += [[float(s.pts[0][0]), float(s.pts[0][1]), "corner"] for s in segs]
-    holes = sorted((h for o in ols for h in o.holes), key=lambda h: -float(np.prod(np.ptp(h, axis=0))))
-    out["snaps"] += [middle(h, "hole centre") for h in holes[:6]]
+            fits.append(fit_outline(poly, v.fit if v.smooth else "lines", v.smoothing, v.corner_angle, scale=scale,
+                                    snap=v.snap))
+            out["fitted"].append(_thin(segments_to_polyline(fits[-1])))
+    named = [middle(h, "hole centre") for h in
+             sorted((h for o in ols for h in o.holes), key=lambda h: -float(np.prod(np.ptp(h, axis=0))))[:6]]
     if ols:
-        out["snaps"].append(middle(np.concatenate([o.outer for o in ols]), "outline middle"))
+        named.append(middle(np.concatenate([o.outer for o in ols]), "outline middle"))
         if len(ols) > 1:
-            out["snaps"] += [middle(o.outer, "shape middle") for o in ols[:6]]
+            named += [middle(o.outer, "shape middle") for o in ols[:6]]
+    eng.set_curves(fits, named)
+    out["origins"] = named
+    out["snaps"] = [list(k) for k in eng.keys]
+    out["features"] = [dict(kind=ft.kind, pts=np.asarray(ft.pts, float).tolist(), centre=list(ft.centre),
+                            radius=float(ft.radius), outline=_thin(ft.outline, 200) if ft.outline is not None else None)
+                       for ft in eng.features]
     return out
+
+
+# ------------------------------------------------------------------------ lining drawings up
+def assist(vid: str, overlay: str = "base", placement: str = "beside") -> dict:
+    """The drawing's place in the model (pixels to mm, for the grid and rulers) and another drawing
+    laid over it to line it up with. overlay: "base", "off", "all" or a drawing's id."""
+    import base64
+
+    from sketchcad.layout import compare, frames, ghost, grid_step, guides, shared_axes
+    v = _view(vid)
+    fr = frames(S.project)
+    me, base = fr.get(vid), S.project.base_view()
+    out = dict(id=vid, grid=grid_step(S.project, fr), subdivisions=S.project.workspace.subdivisions, frame=None,
+               ghosts=[], matches=[], info="", canLineUp=me is not None and base is not None and base is not v
+               and base.id in fr)
+    if me is None:
+        out["info"] = "Not lined up: no outline found, or this kind of drawing isn't placed in the model."
+        return out
+    h, w = me.pv.shape_px[:2]
+    xs, ys = np.linspace(-0.5 * w, 1.5 * w, 257), np.linspace(-0.5 * h, 1.5 * h, 257)
+    out["frame"] = dict(provisional=me.provisional, x=xs.tolist(), y=ys.tolist(),
+                        u=me.to_mm(np.stack([xs, 0 * xs], 1))[:, 0].tolist(),
+                        v=me.to_mm(np.stack([0 * ys, ys], 1))[:, 1].tolist())
+    size, sx = me.hi - me.lo, sum(me.mm_per_px()) / 2
+    how = ("its scale line" if v.scale_line else "its own scale" if v.scale > 0 else
+           "its dimensions" if any(d.orient != "ang" for d in v.dimensions) else
+           "the base drawing" if base is not None and v is not base else "the other drawings")
+    out["info"] = ("No size yet: draw a Scale line or a dimension on the base drawing." if me.provisional else
+                   f"{size[0]:.4g} × {size[1]:.4g} mm, sized by {how} ({sx:.3g} mm per pixel).")
+    refs = ([base] if overlay == "base" else [] if overlay == "off" else
+            [x for x in S.project.views_in_step(S.project.step_of(v))] if overlay == "all" else
+            [S.project.view_by_id(overlay)])
+    for r in refs:
+        f = fr.get(r.id) if r is not None and r is not v else None
+        if f is None or not shared_axes(me, f):
+            continue
+        g = ghost(me, f, placement, max_px=1100)
+        if g is None:
+            continue
+        a = g.alpha
+        png = cv2.imencode(".png", cv2.merge([np.full_like(a, 168), np.full_like(a, 230), np.full_like(a, 79), a]))[1]
+        if not out["ghosts"]:
+            out["matches"] = [dict(ok=m.ok(), text=m.text()) for m in compare(me, f)]
+        out["ghosts"].append(dict(name=r.name or r.kind, x=g.x, y=g.y, scale=g.scale, guides=guides(me, f),
+                                  png=base64.b64encode(png.tobytes()).decode()))
+    return out
+
+
+def line_up(vid: str) -> dict:
+    """Put this drawing's origin where the base drawing's is, by matching their outlines."""
+    from sketchcad.layout import aligned_origin, frames
+    v, base = _view(vid), S.project.base_view()
+    if v.scale > 0:
+        v.scale = 0.0                      # a scale set by hand gives way; a scale line stays
+    fr = frames(S.project)
+    near = tuple(v.origin) if v.origin else next((tuple(p[:2]) for p in outline(vid).get("origins", [])), None)
+    at = aligned_origin(fr[vid], fr[base.id], near) if base is not None and vid in fr and base.id in fr else None
+    if at is None:
+        raise ValueError("These two drawings have no outline edge in common to match.")
+    v.origin = at
+    S.changed()
+    return state()
+
+
+def length(text: str):
+    from sketchcad.snapping import parse_length
+    return parse_length(text)
 
 
 # ------------------------------------------------------------------------ depth maps
@@ -580,7 +692,7 @@ def ring_size(system: int, text: str):
 
 COMMANDS = {f.__name__: f for f in (
     schema, state, new, patch, remove_view, add_step, remove_step, move_step, undo, redo, link, outline,
-    remove_relief, check, ring_size)}
+    remove_relief, check, ring_size, set_base, assist, line_up, length)}
 
 
 def call(name: str, args_json: str) -> str:

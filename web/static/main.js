@@ -16,15 +16,17 @@ let cur = null, curStep = null, curRelief = null;
 let busy = false, light, name = localStorage.name || "part";
 const images = new Map(), thumbs = new Map(); // image path -> bitmap / small picture
 let originQueue = [], thinOn = false;
+let overlay = "base", placement = "beside";   // which drawing is shown over this one, and where
 
 const TOOLS = [
   ["pan", "Move"], ["dimension", "Dimension"], ["diameter", "Ø"], ["radius", "R"], ["angle", "Angle"],
-  ["origin", "Origin"], ["crop", "Crop"], ["axis", "Axis"], ["section_line", "Section line"],
+  ["origin", "Origin"], ["scale_line", "Scale line"], ["crop", "Crop"], ["axis", "Axis"], ["section_line", "Section line"],
   ["detail_circle", "Detail"], ["boundary", "Detail boundary"], ["relief", "Depth map"],
 ];
 const HINT = {
   pan: "Drag to move, pinch to zoom. Drag an amber square to adjust a marker.",
-  dimension: "Drag from one point to the other, then type the real size.",
+  dimension: "Drag between two points, or tap a drawn line or circle.",
+  scale_line: "Drag along something of known size, such as a ruler in the photo.",
   diameter: "Drag across the circle, edge to edge.", radius: "Drag from the centre to the edge.",
   angle: "Drag from the corner along one arm, then tap the other arm.",
   origin: "Tap the model's 0,0,0 on this drawing.", crop: "Drag a box around just the drawing.",
@@ -43,6 +45,7 @@ const draw = new Drawing($("sketch"), {
   },
   reliefMoved: (r) => change("relief", `${cur}/${r.id}`, { x: r.x, y: r.y, scale: r.scale }),
 });
+window.__drawing = draw;                     // for web/test/ui.mjs
 let viewer;
 
 function say(text, bad = false) {
@@ -64,7 +67,7 @@ async function ask(cmd, args, bytes) {
 }
 async function change(target, id, fields) {
   await take(await ask("patch", [target, id, fields]));
-  if (target === "view" || target === "settings") readOutline();
+  if (["view", "settings", "workspace"].includes(target)) readOutline();
 }
 let saveTimer;
 async function take(state) {
@@ -161,12 +164,27 @@ function readOutline() {
     const id = cur;
     if (!id || busy) return;
     const r = await ask("outline", [id]);
-    if (id !== cur) return;
+    if (id !== cur || !view()) return;
     draw.read = r;
     draw.draw();
+    await readAid(id);
     if (draw.tool === "pan" && r.message) say(`${label(view())}: ${r.message}.`.replace("..", "."));
     renderBar();
   }, 120);
+}
+
+// The grid, the other drawing laid over this one, and how well they line up
+async function readAid(id) {
+  const a = await ask("assist", [id, overlay, placement]);
+  await Promise.all(a.ghosts.map(async (h) => {
+    h.image = await createImageBitmap(await (await fetch("data:image/png;base64," + h.png)).blob());
+    h.png = null;
+  }));
+  if (id !== cur) return;
+  draw.aid = a;
+  if (!draw.moved && !draw.drag) draw.fit();
+  draw.draw();
+  renderRight();
 }
 
 // ------------------------------------------------------------------ drawing on the sketch
@@ -183,6 +201,18 @@ async function onDrawn(tool, data) {
     const done = await editDim({ value: 0, label: "", x3: 0, y3: 0, ...d });
     if (done) await change("view", cur, { dimensions: [...v.dimensions, done] });
     return;
+  }
+  if (tool === "feature") {                  // a tap on a drawn line or circle measures it
+    const [[x1, y1], [x2, y2]] = data.pts, dx = Math.abs(x1 - x2), dy = Math.abs(y1 - y2);
+    const orient = data.kind === "circle" ? "d" : dy < 0.02 * dx ? "h" : dx < 0.02 * dy ? "v" : "a";
+    const done = await editDim({ value: 0, label: "", x3: 0, y3: 0, x1, y1, x2, y2, orient });
+    if (done) await change("view", cur, { dimensions: [...v.dimensions, done] });
+    return;
+  }
+  if (tool === "scale_line") {
+    const mm = await askLength("Scale line", "Its real length", v.scale_line?.[4]);
+    if (mm) await change("view", cur, { scale_line: [...data, mm], scale: 0 });
+    return setTool("pan");
   }
   if (tool === "origin") {
     await change("view", cur, { origin: data });
@@ -218,8 +248,21 @@ async function choose(title, options) {
   return dialog(title, list, el("div", { className: "row" }, btn("Cancel", () => $("dlg").close(""))));
 }
 
+// A size as typed: 12.5, 2 cm, 1 1/2 in, 20 + 1.5 (the desktop app reads the same)
+const sizeInput = (v) => el("input", { type: "text", className: "size", autocomplete: "off", placeholder: "mm, or 2 cm, 3/8 in", value: v ? String(+(+v).toFixed(5)) : "", required: true });
+async function askLength(title, text, now) {
+  const val = sizeInput(now);
+  const p = dialog(title, el("form", { method: "dialog" }, el("label", { className: "f" }, el("span", { textContent: text }), val),
+    el("div", { className: "row" }, btn("Cancel", (e) => { e.preventDefault(); $("dlg").close(""); }), el("button", { className: "primary", value: "ok", textContent: "OK" }))));
+  val.focus();
+  if ((await p) !== "ok") return null;
+  const mm = await send("length", [val.value]);
+  if (!mm) say(`"${val.value}" can't be read as a size.`, true);
+  return mm;
+}
+
 async function editDim(d) {
-  const val = el("input", { type: "number", inputMode: "decimal", step: "any", value: d.value || "", required: true });
+  const val = d.orient === "ang" ? el("input", { type: "number", className: "size", inputMode: "decimal", step: "any", value: d.value || "", required: true }) : sizeInput(d.value);
   const lab = el("input", { type: "text", value: d.label });
   const kinds = { h: "Horizontal", v: "Vertical", a: "Straight", d: "Diameter Ø", r: "Radius R" };
   const kind = el("select", {}, ...Object.entries(kinds).map(([k, t]) => new Option(t, k, false, k === d.orient)));
@@ -229,15 +272,16 @@ async function editDim(d) {
   sys.onchange = size.oninput;
   const f = (t, i) => el("label", { className: "f" }, el("span", { textContent: t }), i);
   const form = el("form", { method: "dialog" },
-    f(d.orient === "ang" ? "Angle (°)" : `Size (${st.units})`, val), d.orient === "ang" ? null : f("Measures", kind), f("Label", lab),
+    f(d.orient === "ang" ? "Angle (°)" : "Size", val), d.orient === "ang" ? null : f("Measures", kind), f("Label", lab),
     d.orient === "ang" ? null : el("details", {}, el("summary", { textContent: "From a ring size", className: "note" }), f("System", sys), f("Size", size)),
     el("div", { className: "row" }, btn("Cancel", (e) => { e.preventDefault(); $("dlg").close(""); }),
       el("button", { className: "primary", value: "ok", textContent: "OK" })));
   const p = dialog("Dimension", form);
   val.focus();
   if ((await p) !== "ok") return null;
-  if (!(+val.value > 0)) { say("A dimension needs a size above zero.", true); return null; }
-  return { ...d, value: +val.value, label: lab.value.trim(), orient: d.orient === "ang" ? "ang" : kind.value };
+  const value = d.orient === "ang" ? +val.value : await send("length", [val.value]);
+  if (!(value > 0)) { say(`"${val.value}" can't be read as a size. Try 12.5, 2 cm or 3/8 in.`, true); return null; }
+  return { ...d, value, label: lab.value.trim(), orient: d.orient === "ang" ? "ang" : kind.value };
 }
 
 // ------------------------------------------------------------------ panels
@@ -292,7 +336,7 @@ function renderLeft() {
     const add = (v, child) => {
       const b = el("button", { className: "view" + (v.id === cur ? " sel" : "") + (child ? " child" : ""), onclick: () => select(v.id) },
         el("img", { src: thumbs.get(v.image_path) || "", alt: "" }),
-        el("span", {}, label(v), el("small", { textContent: v.kind + (v.origin || ["detail", "reference", "path"].includes(v.kind) ? "" : ", no origin") })));
+        el("span", {}, label(v), el("small", { textContent: v.kind + (v.id === st.base ? ", base" : "") + (v.origin || ["detail", "reference", "path"].includes(v.kind) ? "" : ", no origin") })));
       box.append(b);
       inStep.filter((c) => c.parent === v.id && c !== v).forEach((c) => add(c, true));
     };
@@ -313,7 +357,7 @@ async function removeStep() {
   await take(await ask("remove_step", [s.id]));
 }
 
-const openGroups = new Set(JSON.parse(localStorage.groups || '["Drawing","Dimensions","Step","Depth map","Export"]'));
+const openGroups = new Set(JSON.parse(localStorage.groups || '["Drawing","Dimensions","Scale and line up","Step","Depth map","Export"]'));
 function group(title, ...kids) {
   const d = el("details", { className: "group", open: openGroups.has(title) }, el("summary", { textContent: title }), el("div", {}, ...kids));
   d.ontoggle = () => { d.open ? openGroups.add(title) : openGroups.delete(title); localStorage.groups = JSON.stringify([...openGroups]); };
@@ -379,16 +423,33 @@ function drawingPanel() {
         }, draw.selected === i ? "on" : ""),
         el("button", { textContent: "✕", ariaLabel: "Delete dimension", onclick: () => { draw.selected = -1; set({ dimensions: v.dimensions.filter((_, j) => j !== i) }); } }))),
       v.dimensions.length ? null : el("p", { className: "note", textContent: "None yet. Pick Dimension below the drawing and drag between two points." })));
+    if (["front", "side", "top", "section"].includes(v.kind)) out.push(lineUpPanel(v));
     out.push(...rest);
     if (["front", "side", "top"].includes(v.kind)) out.push(depthPanel(v));
-    const clear = [["crop", "Clear crop"], ["origin", "Clear origin"], ["axis", "Clear axis"], ["boundary", "Clear boundary"]].filter(([k]) => v[k]);
+    const clear = [["crop", "Clear crop"], ["origin", "Clear origin"], ["axis", "Clear axis"], ["scale_line", "Clear scale line"], ["boundary", "Clear boundary"]].filter(([k]) => v[k]);
     out.push(el("div", { className: "row" }, ...clear.map(([k, t]) => btn(t, () => set({ [k]: null }))),
       v.parent ? btn("Unlink", () => set({ parent: null, marker: null })) : null,
       btn("Remove drawing", async () => { await take(await ask("remove_view", [v.id])); readOutline(); })));
   }
   out.push(el("h2", { textContent: "This step" }), ...fields(schema.step, step(), (f) => change("step", curStep, f)));
-  out.push(el("h2", { textContent: "Whole model" }), ...fields(schema.settings, st.settings, (f) => change("settings", "", f)));
+  out.push(el("h2", { textContent: "Whole model" }), ...fields(schema.workspace, st.workspace, (f) => change("workspace", "", f)),
+    ...fields(schema.settings, st.settings, (f) => change("settings", "", f)));
   return out;
+}
+
+function lineUpPanel(v) {
+  const base = st.views.find((x) => x.id === st.base), a = draw.aid?.id === v.id ? draw.aid : null;
+  const pickOne = (text, opts, now, cb) => { const s = el("select", { onchange: () => { cb(s.value); readAid(cur); } }, ...opts.map(([k, n]) => new Option(n, k, false, k === now))); return el("label", { className: "f" }, el("span", { textContent: text }), s); };
+  const others = st.views.filter((x) => x !== v && ["front", "side", "top", "section"].includes(x.kind));
+  return group("Scale and line up",
+    v === base ? el("p", { className: "note", textContent: "This is the base drawing: the others take their scale and origin from it." })
+      : btn("Make this the base drawing", async () => { await take(await ask("set_base", [v.id])); readOutline(); }),
+    a ? el("p", { className: "note", textContent: a.info }) : null,
+    ...(others.length ? [
+      pickOne("Show over it", [["base", "Base drawing" + (base ? "" : " (none)")], ["off", "Nothing"], ["all", "All of this step"], ...others.map((x) => [x.id, label(x)])], overlay, (x) => (overlay = x)),
+      pickOne("Placed", [["beside", "Beside, like a sheet"], ["on top", "On top"]], placement, (x) => (placement = x))] : []),
+    ...(a?.matches || []).map((m) => el("p", { className: "match " + (m.ok ? "ok" : "off"), textContent: m.text })),
+    a?.canLineUp ? btn("Line up with the base drawing", async () => { await take(await ask("line_up", [v.id])); readOutline(); say("Lined up by outline."); }, "wide") : null);
 }
 
 function depthPanel(v) {
@@ -437,7 +498,7 @@ function modelPanel() {
 
 function renderTools() {
   const v = view(), k = v?.kind;
-  const fits = { axis: k === "section", boundary: k === "detail", relief: !!v?.reliefs.length, section_line: k !== "section" && k !== "detail", detail_circle: k !== "detail" };
+  const fits = { axis: k === "section", boundary: k === "detail", relief: !!v?.reliefs.length, scale_line: ["front", "side", "top", "section"].includes(k), section_line: k !== "section" && k !== "detail", detail_circle: k !== "detail" };
   $("tools").replaceChildren(...(v ? TOOLS.filter(([t]) => fits[t] !== false).map(([t, n]) => {
     const b = btn(n, () => { if (t !== "origin") originQueue = []; setTool(t); }, draw.tool === t ? "on" : "");
     b.setAttribute("aria-pressed", draw.tool === t);
@@ -447,13 +508,15 @@ function renderTools() {
 function renderBar() {
   const v = view(), kids = [];
   if (v && originQueue.length && draw.tool === "origin") {
-    const s = draw.read?.snaps?.find((x) => x[2] !== "corner");
+    const s = draw.read?.origins?.[0];
     kids.push(el("p", {}, `Set origin: ${label(v)} (${v.kind}). Tap the same physical point on every drawing.`),
       s ? btn(`Use ${s[2]}`, () => onDrawn("origin", [s[0], s[1]])) : null,
       btn("Skip", () => { originQueue.shift(); nextOrigin(); }));
   } else if (v) {
     const toggle = (t, on, cb) => { const b = btn(t, () => { cb(); draw.draw(); renderBar(); }, on ? "on" : ""); b.setAttribute("aria-pressed", on); return b; };
-    kids.push(toggle("Snap", draw.snapOn, () => (draw.snapOn = !draw.snapOn)),
+    kids.push(toggle("Snap to lines", draw.snapTo.lines, () => (draw.snapTo.lines = !draw.snapTo.lines)),
+      toggle("Snap to grid", draw.snapTo.grid, () => (draw.snapTo.grid = !draw.snapTo.grid)),
+      toggle("Grid", draw.show.grid, () => (draw.show.grid = !draw.show.grid)),
       toggle("Outline", draw.show.outline, () => (draw.show.outline = !draw.show.outline)),
       toggle("Curves", draw.show.fitted, () => (draw.show.fitted = !draw.show.fitted)), btn("Fit", () => draw.fit()));
   }

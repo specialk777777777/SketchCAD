@@ -1,7 +1,7 @@
 // The drawing view: the sketch with its outline and markers, drawn and dragged by finger,
 // Apple Pencil or mouse. Two fingers always pan and zoom, whatever the tool.
-const COL = { dim: "#7fc4c2", sel: "#f2a93b", axis: "#e4573a", origin: "#5fd0a2", crop: "#f5c542", link: "#b78cff", fit: "#4fa6a8", shape: "#ff8c00" };
-const LINE = ["dimension", "diameter", "radius", "axis", "section_line", "angle"];
+const COL = { dim: "#7fc4c2", sel: "#f2a93b", axis: "#e4573a", origin: "#5fd0a2", crop: "#f5c542", link: "#b78cff", scale: "#f7c26a", guide: "#4fe6a8", fit: "#4fa6a8", shape: "#ff8c00" };
+const LINE = ["dimension", "diameter", "radius", "axis", "section_line", "angle", "scale_line"];
 const CIRCLE = ["detail_circle", "boundary"];
 
 export class Drawing {
@@ -11,8 +11,8 @@ export class Drawing {
     this.on = on;                 // {drawn(tool, data), edited(fields), hint(text)}
     this.t = { s: 1, x: 0, y: 0 };
     this.tool = "pan";
-    this.snapOn = true;
-    this.show = { outline: true, fitted: false };
+    this.snapTo = { lines: true, grid: false };
+    this.show = { outline: true, fitted: false, grid: true };
     this.reliefImages = new Map();
     this.ptrs = new Map();
     canvas.addEventListener("pointerdown", (e) => this.down(e));
@@ -33,7 +33,7 @@ export class Drawing {
     this.img = image;
     this.children = children || [];
     this.reliefSrc = reliefSrc;
-    if (fresh) { this.read = null; this.selected = -1; this.pend = null; this.fit(); }
+    if (fresh) { this.read = null; this.aid = null; this.selected = -1; this.pend = null; this.fit(); }
     this.draw();
   }
 
@@ -52,43 +52,109 @@ export class Drawing {
 
   fit() {
     if (!this.img || !this.w) return;
-    const s = Math.min(this.w / this.img.width, this.h / this.img.height) * 0.94;
-    this.t = { s, x: (this.w - this.img.width * s) / 2, y: (this.h - this.img.height * s) / 2 };
+    // everything on show: the drawing, and any other drawing laid beside it
+    let [x0, y0, x1, y1] = [0, 0, this.img.width, this.img.height];
+    for (const h of this.aid?.ghosts || []) {
+      x0 = Math.min(x0, h.x); y0 = Math.min(y0, h.y);
+      x1 = Math.max(x1, h.x + h.image.width * h.scale); y1 = Math.max(y1, h.y + h.image.height * h.scale);
+    }
+    const s = Math.min(this.w / (x1 - x0), this.h / (y1 - y0)) * 0.94;
+    this.t = { s, x: this.w / 2 - (s * (x0 + x1)) / 2, y: this.h / 2 - (s * (y0 + y1)) / 2 };
+    this.moved = false;
     this.draw();
   }
 
   zoom(k, x, y) {
     const s = Math.min(60, Math.max(0.02, this.t.s * k)), r = s / this.t.s;
     this.t = { s, x: x - (x - this.t.x) * r, y: y - (y - this.t.y) * r };
+    this.moved = true;
     this.draw();
   }
 
   local(e) { const b = this.c.getBoundingClientRect(); return { x: e.clientX - b.left, y: e.clientY - b.top }; }
   toImg(p) { return { x: (p.x - this.t.x) / this.t.s, y: (p.y - this.t.y) / this.t.s }; }
 
-  // ---- snapping: named points first (corners, centres, other markers), then the drawn line itself
-  snap(p, touch) {
-    if (!this.snapOn || !this.view) return { ...p };
-    const reach = (touch ? 18 : 10) / this.t.s;
-    let best = null, bd = reach;
-    const named = [...(this.read?.snaps || [])];
-    if (this.view.origin) named.push([...this.view.origin, "origin"]);
-    for (const d of this.view.dimensions) named.push([d.x1, d.y1, "dimension end"], [d.x2, d.y2, "dimension end"]);
-    for (const [x, y, name] of named) {
-      const d = Math.hypot(x - p.x, y - p.y);
-      if (d < bd) { bd = d; best = { x, y, name }; }
+  // ---- pixels <-> mm, from the engine's own map of this drawing (see bridge.assist)
+  static lerp(from, to, x) {
+    const n = from.length, up = from[n - 1] > from[0];
+    let lo = 0, hi = n - 1;
+    while (hi - lo > 1) { const m = (lo + hi) >> 1; (from[m] <= x) === up ? (lo = m) : (hi = m); }
+    return to[lo] + ((x - from[lo]) * (to[hi] - to[lo])) / (from[hi] - from[lo] || 1);
+  }
+  mm(p) { const f = this.aid?.frame; return f && { u: Drawing.lerp(f.x, f.u, p.x), v: Drawing.lerp(f.y, f.v, p.y) }; }
+  px(u, v) { const f = this.aid.frame; return { x: Drawing.lerp(f.u, f.x, u), y: Drawing.lerp(f.v, f.y, v) }; }
+
+  // main and fine grid spacing at this zoom, as layout.visible_grid does it
+  gridNow() {
+    const a = this.aid, f = a?.frame;
+    if (!f) return null;
+    const perMm = this.t.s / Math.abs((f.u[256] - f.u[0]) / (f.x[256] - f.x[0]));
+    let main = a.grid;
+    while (main * perMm < 9 && main < 1e9) {
+      const want = main * 2.1, mag = 10 ** Math.floor(Math.log10(want));
+      main = [1, 2, 5, 10].map((k) => k * mag).reduce((x, y) => (Math.abs(Math.log(y / want)) < Math.abs(Math.log(x / want)) ? y : x));
     }
-    if (best) return best;
-    for (const poly of (this.read?.shapes || []).flat().concat(this.view.kind === "path" ? this.read?.fitted || [] : [])) {
-      for (let i = 0; i < poly.length; i++) {
-        const [ax, ay] = poly[i], [bx, by] = poly[(i + 1) % poly.length];
-        const vx = bx - ax, vy = by - ay, L = vx * vx + vy * vy || 1;
-        const k = Math.max(0, Math.min(1, ((p.x - ax) * vx + (p.y - ay) * vy) / L));
-        const x = ax + k * vx, y = ay + k * vy, d = Math.hypot(x - p.x, y - p.y);
+    const fine = a.grid / Math.max(1, a.subdivisions);
+    return { main, fine: main === a.grid && fine * perMm >= 7 ? fine : main };
+  }
+
+  // ---- snapping, in the order the desktop app uses: named points, the other drawing's edges, the
+  // outline, the middle of any pen line, then the grid
+  snap(p, touch) {
+    if (!this.view) return { ...p };
+    const reach = (touch ? 18 : 10) / this.t.s;
+    if (this.snapTo.lines) {
+      const named = [...(this.read?.snaps || [])];
+      if (this.view.origin) named.push([...this.view.origin, "origin"]);
+      for (const d of this.view.dimensions) named.push([d.x1, d.y1, "dimension end"], [d.x2, d.y2, "dimension end"]);
+      let best = null, bd = reach;
+      for (const [x, y, name] of named) {
+        const d = Math.hypot(x - p.x, y - p.y);
+        if (d < bd) { bd = d; best = { x, y, name }; }
+      }
+      if (best) return best;
+      const g = { x: null, y: null };
+      for (const [ax, at, name] of this.aid?.ghosts[0]?.guides || [])
+        if (Math.abs(at - p[ax]) <= Math.min(reach * 0.7, g[ax] ? Math.abs(g[ax].at - p[ax]) : Infinity)) g[ax] = { at, name };
+      for (const poly of (this.read?.shapes || []).flat().concat(this.view.kind === "path" ? this.read?.fitted || [] : [])) {
+        for (let i = 0; i < poly.length; i++) {
+          const [ax, ay] = poly[i], [bx, by] = poly[(i + 1) % poly.length];
+          const vx = bx - ax, vy = by - ay, L = vx * vx + vy * vy || 1;
+          const k = Math.max(0, Math.min(1, ((p.x - ax) * vx + (p.y - ay) * vy) / L));
+          const x = ax + k * vx, y = ay + k * vy, d = Math.hypot(x - p.x, y - p.y);
+          if (d < bd) { bd = d; best = { x, y, name: "outline" }; }
+        }
+      }
+      if (!best) for (const [x, y] of this.read?.ridge || []) {
+        const d = Math.hypot(x - p.x, y - p.y);
         if (d < bd) { bd = d; best = { x, y, name: "drawn line" }; }
       }
+      if (g.x || g.y) return { x: g.x?.at ?? best?.x ?? p.x, y: g.y?.at ?? best?.y ?? p.y, name: [g.x, g.y].filter(Boolean).map((k) => k.name).join(" + ") };
+      if (best) return best;
     }
-    return best || { ...p };
+    const grid = this.snapTo.grid && this.gridNow();
+    if (grid) {
+      const m = this.mm(p), r = (x) => Math.round(x / grid.fine) * grid.fine;
+      return { ...this.px(r(m.u), r(m.v)), name: "grid" };
+    }
+    return { ...p };
+  }
+
+  // A drawn line or circle under a tap, to measure it in one go
+  feature(p) {
+    let best = null, bd = 20 / this.t.s;
+    for (const f of this.read?.features || []) {
+      let d;
+      if (f.kind === "circle") d = Math.abs(Math.hypot(p.x - f.centre[0], p.y - f.centre[1]) - f.radius);
+      else if (f.kind === "loop") d = Math.min(...f.outline.map(([x, y]) => Math.hypot(x - p.x, y - p.y)));
+      else {
+        const [[ax, ay], [bx, by]] = f.pts, vx = bx - ax, vy = by - ay;
+        const k = Math.max(0, Math.min(1, ((p.x - ax) * vx + (p.y - ay) * vy) / (vx * vx + vy * vy || 1)));
+        d = Math.hypot(ax + k * vx - p.x, ay + k * vy - p.y);
+      }
+      if (d < bd) { bd = d; best = f; }
+    }
+    return best;
   }
 
   // ---- points that can be dragged in Pan mode
@@ -106,6 +172,7 @@ export class Drawing {
     });
     if (v.origin) out.push([...v.origin, arr("origin", v.origin, 0)]);
     if (v.axis) out.push([v.axis[0], v.axis[1], arr("axis", v.axis, 0)], [v.axis[2], v.axis[3], arr("axis", v.axis, 2)]);
+    if (v.scale_line) out.push([v.scale_line[0], v.scale_line[1], arr("scale_line", v.scale_line, 0)], [v.scale_line[2], v.scale_line[3], arr("scale_line", v.scale_line, 2)]);
     if (v.boundary) circle("boundary", v.boundary, (c) => ({ boundary: c }));
     if (v.crop) {
       const c = v.crop;
@@ -149,7 +216,7 @@ export class Drawing {
       this.drag = r && !r.applied ? { relief: r, dx: r.x - q.x, dy: r.y - q.y } : { pan: p };
     } else {
       const a = this.snap(q, touch);
-      this.drag = { a, b: a, touch, start: p };
+      this.drag = { a, b: a, raw: q, touch };
     }
     this.draw();
   }
@@ -177,6 +244,7 @@ export class Drawing {
     const q = this.toImg(p);
     if (D.pan) {
       this.t.x += p.x - last.x; this.t.y += p.y - last.y;
+      this.moved = true;
       if (Math.hypot(p.x - D.pan.x, p.y - D.pan.y) > 6) D.tap = null;
     } else if (D.relief) {
       D.relief.x = q.x + D.dx; D.relief.y = q.y + D.dy;
@@ -224,14 +292,18 @@ export class Drawing {
     this.on.picked(best);
   }
 
-  finish({ a, b }) {
+  finish({ a, b, raw }) {
     if (this.tool === "origin") return this.on.drawn("origin", [b.x, b.y]);
     if (this.pend) {              // angle: the point on the second arm
       const p = this.pend;
       this.pend = null;
       return this.on.drawn("angle", { x1: p.a.x, y1: p.a.y, x2: p.b.x, y2: p.b.y, x3: b.x, y3: b.y });
     }
-    if (Math.hypot(a.x - b.x, a.y - b.y) * this.t.s < 8) return this.on.hint("Drag from one point to the other.");
+    if (Math.hypot(a.x - b.x, a.y - b.y) * this.t.s < 8) {
+      const f = this.tool === "dimension" && this.feature(raw);
+      if (f) return this.on.drawn("feature", f);
+      return this.on.hint("Drag from one point to the other" + (this.tool === "dimension" ? ", or tap a drawn line or circle." : "."));
+    }
     if (this.tool === "angle") { this.pend = { a, b }; return this.on.hint("Now tap a point on the second arm."); }
     if (this.tool === "crop")
       return this.on.drawn("crop", [Math.min(a.x, b.x), Math.min(a.y, b.y), Math.abs(a.x - b.x), Math.abs(a.y - b.y)]);
@@ -262,6 +334,8 @@ export class Drawing {
     g.transform(t.s, 0, 0, t.s, t.x, t.y);
     g.imageSmoothingEnabled = t.s < 3;
     g.drawImage(this.img, 0, 0);
+    if (this.show.grid) this.drawGrid(t);
+    for (const h of this.aid?.ghosts || []) if (h.image) g.drawImage(h.image, h.x, h.y, h.image.width * h.scale, h.image.height * h.scale);
     const path = (poly, close = true) => { g.beginPath(); poly.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y))); if (close) g.closePath(); };
     if (this.read && this.show.outline) {
       g.beginPath();
@@ -288,6 +362,11 @@ export class Drawing {
       g.fillStyle = "rgba(7,17,18,.85)"; g.fillRect(-w / 2, -11, w, 20);
       g.fillStyle = col; g.textAlign = "center"; g.textBaseline = "middle"; g.fillText(text, 0, 0); g.restore();
     };
+    for (const [ax, at] of this.aid?.ghosts[0]?.guides || []) {
+      const W = 1e4, a = [ax === "x" ? at : -W, ax === "x" ? -W : at], b = [ax === "x" ? at : W, ax === "x" ? W : at];
+      line(...a, ...b, "rgba(79,230,168,.5)", 1, [3, 5]);
+    }
+    if (v.scale_line) { const k = v.scale_line; line(...k.slice(0, 4), COL.scale, 3); label("scale " + +k[4].toFixed(4), (k[0] + k[2]) / 2, (k[1] + k[3]) / 2 - 14 * px, COL.scale); }
     if (v.crop) { const c = v.crop; g.strokeStyle = COL.crop; g.lineWidth = 2 * px; g.setLineDash([8 * px, 6 * px]); g.strokeRect(...c); g.setLineDash([]); }
     if (v.axis) { line(...v.axis, COL.axis, 2, [14, 5, 3, 5]); label("axis", (v.axis[0] + v.axis[2]) / 2, (v.axis[1] + v.axis[3]) / 2 - 14 * px, COL.axis); }
     if (v.origin) {
@@ -304,7 +383,7 @@ export class Drawing {
       else { line(...m, COL.link, 3, [14, 5, 3, 5]); label(c.name || "section", m[2], m[3], COL.link); }
     }
     v.dimensions.forEach((k, i) => this.drawDim(k, i === this.selected ? COL.sel : COL.dim, line, ring, label, px));
-    if (this.tool === "origin") for (const [x, y, n] of this.read?.snaps || []) if (n !== "corner") ring(x, y, 9 * px, COL.origin, 1.5, [3, 3]);
+    if (this.tool === "origin") for (const [x, y] of this.read?.origins || []) ring(x, y, 9 * px, COL.origin, 1.5, [3, 3]);
     if (this.tool === "pan") for (const [x, y] of this.handles()) {
       g.fillStyle = COL.sel; g.strokeStyle = "#f3efe5"; g.lineWidth = px;
       g.beginPath(); g.rect(x - 4 * px, y - 4 * px, 8 * px, 8 * px); g.fill(); g.stroke();
@@ -320,6 +399,23 @@ export class Drawing {
       else if (LINE.includes(this.tool)) line(a.x, a.y, b.x, b.y, COL.sel);
     }
     g.restore();
+  }
+
+  drawGrid(t) {
+    const G = this.gridNow();
+    if (!G) return;
+    const { g } = this, tl = this.toImg({ x: 0, y: 0 }), br = this.toImg({ x: this.w, y: this.h });
+    // the loupe draws with its own zoom but over the same part of the drawing, so this range covers it
+    const a = this.mm(tl), b = this.mm(br);
+    const lines = (step, col) => {
+      g.strokeStyle = col; g.lineWidth = 1 / t.s; g.beginPath();
+      const span = (p, q) => { const lo = Math.ceil(Math.min(p, q) / step), hi = Math.floor(Math.max(p, q) / step); return hi - lo > 600 ? [] : Array.from({ length: Math.max(0, hi - lo + 1) }, (_, i) => (lo + i) * step); };
+      for (const u of span(a.u, b.u)) { const { x } = this.px(u, 0); g.moveTo(x, tl.y); g.lineTo(x, br.y); }
+      for (const v of span(a.v, b.v)) { const { y } = this.px(0, v); g.moveTo(tl.x, y); g.lineTo(br.x, y); }
+      g.stroke();
+    };
+    if (G.fine < G.main) lines(G.fine, "rgba(79,166,168,.22)");
+    lines(G.main, "rgba(79,166,168,.55)");
   }
 
   drawDim(d, col, line, ring, label, px) {
