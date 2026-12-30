@@ -106,7 +106,7 @@ def _read_ink(view: View, gray: np.ndarray, reading: Reading) -> tuple[np.ndarra
         # Only the cropped part is looked at, so what lies outside can't sway the ink level.
         sheet = None
         if not box:                 # paper on a desk: only the paper counts
-            q = cleanup.find_sheet(gray)
+            q = cleanup.sheet_in(view.image_path, gray)
             if q is not None:
                 sheet = cleanup.sheet_mask(gray.shape, q)
                 x, y, w, h = cv2.boundingRect(sheet)
@@ -142,6 +142,11 @@ def fill_ink(view: View, ink: np.ndarray, full_shape, reading: Reading | None = 
         m, dropped = cleanup.drop_small(m, flips)
         if reading is not None:
             reading.ignored = dropped
+            # only joins that shape the outline are worth reporting, not those inside handwriting
+            edge = cv2.dilate(cv2.morphologyEx(m, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)), np.ones((7, 7), np.uint8))
+            h, w = m.shape
+            reading.bridges = [b for b in reading.bridges
+                               if edge[min(h - 1, max(0, int(b[len(b) // 2][1]))), min(w - 1, max(0, int(b[len(b) // 2][0])))]]
     if m.shape != tuple(full_shape):
         big = cv2.resize(m, (full_shape[1], full_shape[0]), interpolation=cv2.INTER_LINEAR)
         m = np.where(big > 127, 255, 0).astype(np.uint8)

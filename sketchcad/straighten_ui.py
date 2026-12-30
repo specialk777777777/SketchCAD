@@ -22,8 +22,8 @@ class _Corner(QGraphicsEllipseItem):
         self.setBrush(QBrush(c))
         self.setCursor(Qt.SizeAllCursor)
         self.setZValue(2)
-        self.setPos(x, y)
         self.moved = moved
+        self.setPos(x, y)
 
     def itemChange(self, change, value):
         if change == QGraphicsItem.ItemPositionHasChanged:

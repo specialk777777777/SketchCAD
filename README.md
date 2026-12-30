@@ -108,7 +108,7 @@ The switches are at the bottom right and in the **View** menu.
 1. **Add images** (toolbar). One drawing per image works best. Files named `front`, `side`,
    `top` or `section` are labelled automatically; otherwise set **Kind** on the right.
 2. Check the **orange tint**: that's the shape the program read from your lines.
-   If it's wrong:
+   Messy sketches are cleaned up as they're read (see *Messy sketches* below). If it's wrong:
    - **Crop** (tool 3): drag a box around just the drawing, so notes and smudges are ignored.
    - **Close gaps**: raise it if a line has breaks and the shape doesn't fill.
    - **Ink threshold**: raise it for faint pencil.
@@ -175,6 +175,41 @@ The switches are at the bottom right and in the **View** menu.
     (or double-clicking a tab) is focus mode with both side panels away. Click a settings box's
     title (▾ View, ▾ Dimensions, ▾ Depth maps) to fold it. The layout is remembered between
     sessions; View ▸ Reset layout puts it back.
+
+### Messy sketches
+
+![Messy drawings and what SketchCAD reads from them](docs/messy_demo.png)
+
+(Computer-made test drawings from `tests/messy.py`: top as drawn, middle with Clean up off, bottom on.)
+
+Phone photos of rough pencil sketches are fine. With **Clean up** on `auto` (the default for new
+drawings) the program:
+
+- ignores shadows across the page, smudges, rubbed-out earlier tries, and the ruling of graph or
+  lined paper; if the sheet lies on a darker desk, only the paper is read;
+- turns a line you went over several times into one line down the middle of the strokes;
+- joins breaks: each loose end is carried on to the end it was heading for, round a curve or into a
+  corner. Joins that shape the outline show **dotted violet**, and the note under *Clean up* says
+  what was done. Lines that overshoot a corner don't matter.
+
+`strong` reaches across bigger breaks and looser strokes. `off` reads the ink exactly as drawn;
+projects saved before this existed open with `off`, so their models don't change.
+
+For whatever it gets wrong, touch up the drawing. The photo itself is never changed, everything can
+be undone, and **Clear touch-ups** starts over:
+
+- **Erase** (E): rub out stray lines, notes and construction lines. Shift+wheel sets the size.
+- **Draw line** (B): draw in a missing line or go over a faint one.
+- **Fill / hole** (H): click inside an area to switch it between solid and empty.
+
+Two more helpers:
+
+- **Straighten photo**: a photo taken at an angle squashes the shape. The paper's corners are found
+  for you (or drag the handles there) and the page is flattened to its real proportions, saved as a
+  new picture next to the photo. Dimensions and marks move along. Do it before dimensioning. For a
+  steep angle, pick the paper size instead of *Work it out*.
+- **Ignore coloured marks**: draw in pencil or black, write notes and sizes in red or blue, and only
+  the drawing is read.
 
 ### Depth maps: filigree, engraving and texture
 

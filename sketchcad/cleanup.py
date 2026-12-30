@@ -242,23 +242,47 @@ def find_ink(gray: np.ndarray, reading: Reading | None = None, strong: bool = Fa
 def find_sheet(img: np.ndarray) -> np.ndarray | None:
     """The four corners of a sheet of paper photographed on something darker (top left, top right,
     bottom right, bottom left; full-image pixels), or None if the paper fills the picture."""
-    gray = img if img.ndim == 2 else img.max(2)      # paper is bright in every colour
+    gray = img if img.ndim == 2 else img.min(2)      # white paper is bright in every colour
     h, w = gray.shape
     f = min(1.0, 600.0 / max(h, w))
     small = cv2.resize(gray, (max(1, int(w * f)), max(1, int(h * f))), interpolation=cv2.INTER_AREA)
     # pen lines off, then paper against desk
     small = cv2.medianBlur(cv2.morphologyEx(small, cv2.MORPH_CLOSE, _disc(5)), 7)
-    level, m = cv2.threshold(small, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    lo, hi = small[m == 0], small[m > 0]
-    if not len(lo) or not len(hi) or float(hi.mean()) - float(lo.mean()) < 45:
+    if float(np.percentile(small, 97)) - float(np.percentile(small, 3)) < 45:
         return None
-    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, _disc(6))
+    # A shadow may fall across the paper, so several levels are tried and the biggest quadrilateral
+    # with a crisp paper-to-desk step along all four sides wins; a shadow's soft edge isn't one.
+    otsu, _ = cv2.threshold(small, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    lo, hi = np.percentile(small, [3, 97])
+    best, size = None, 0.0
+    for level in sorted({float(otsu), *np.linspace(lo, hi, 10)[1:-1]}):
+        q = _sheet_at(small, level)
+        if q is not None:
+            a = float(cv2.contourArea(q.astype(np.float32)))
+            if a > size:
+                best, size = q, a
+    return None if best is None else (best + 0.5) / f
+
+
+def sheet_in(path: str, gray: np.ndarray) -> np.ndarray | None:
+    """find_sheet for a picture file already read as grey (colour tells paper from desk better)."""
+    mode = cv2.IMREAD_REDUCED_COLOR_4 if max(gray.shape) >= 2400 else cv2.IMREAD_COLOR
+    img = cv2.imread(path, mode)
+    if img is None:
+        return find_sheet(gray)
+    q = find_sheet(img)
+    return None if q is None else q * [gray.shape[1] / img.shape[1], gray.shape[0] / img.shape[0]]
+
+
+def _sheet_at(small: np.ndarray, level: float) -> np.ndarray | None:
+    m = cv2.morphologyEx(np.where(small > level, 255, 0).astype(np.uint8), cv2.MORPH_OPEN, _disc(6))
     cs, _ = cv2.findContours(m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     if not cs:
         return None
-    c = cv2.convexHull(max(cs, key=cv2.contourArea))
-    area, total = cv2.contourArea(c), small.size
-    if not 0.08 * total < area < 0.97 * total:
+    big = max(cs, key=cv2.contourArea)
+    c = cv2.convexHull(big)
+    area = cv2.contourArea(c)
+    if not 0.08 * small.size < area < 0.97 * small.size or cv2.contourArea(big) < 0.9 * area:
         return None
     peri = cv2.arcLength(c, True)
     for eps in (0.01, 0.02, 0.03, 0.05, 0.08):
@@ -267,32 +291,49 @@ def find_sheet(img: np.ndarray) -> np.ndarray | None:
             break
     if len(q) != 4 or cv2.contourArea(q.astype(np.float32)) < 0.88 * area:
         return None
-    # the desk shows as dark corners or edges; a shadow across the paper is not a sheet edge
-    on_border = ((q[:, 0] < 3) | (q[:, 1] < 3) | (q[:, 0] > small.shape[1] - 4) | (q[:, 1] > small.shape[0] - 4)).sum()
-    if on_border >= 3:
-        return None
     # Sharpen the corners: a straight line through the middle of each side, crossed with the next.
-    edge = max(cs, key=cv2.contourArea)[:, 0, :].astype(float)
+    edge = big[:, 0, :].astype(float)
     q = order_corners(q)
+    h, w = small.shape
     sides = []
     for a, b in zip(q, np.roll(q, -1, 0)):
-        d = (b - a) / max(1e-9, np.linalg.norm(b - a))
-        t, off = (edge - a) @ d, np.abs((edge - a) @ np.array([-d[1], d[0]]))
-        near = edge[(off < 5) & (t > 0.12 * np.linalg.norm(b - a)) & (t < 0.88 * np.linalg.norm(b - a))]
+        length = max(1e-9, float(np.linalg.norm(b - a)))
+        d = (b - a) / length
+        out = np.array([d[1], -d[0]])                   # corners run clockwise on screen: this points outwards
+        t, off = (edge - a) @ d, np.abs((edge - a) @ out)
+        near = edge[(off < 5) & (t > 0.12 * length) & (t < 0.88 * length)]
         if len(near) < 8:
-            return (q + 0.5) / f
+            return None
         vx, vy, x0, y0 = cv2.fitLine(near.astype(np.float32), cv2.DIST_HUBER, 0, 0.01, 0.01).ravel()
         sides.append(np.cross([x0, y0, 1.0], [x0 + vx, y0 + vy, 1.0]))
-    out = []
+        ends = near[:: max(1, len(near) // 40)]
+        inn, outn = np.round(ends - 3 * out).astype(int), np.round(ends + 3 * out).astype(int)
+        ok = ((outn >= 0) & (outn < [w, h]) & (inn >= 0) & (inn < [w, h])).all(1)
+        if ok.mean() < 0.5:
+            return None                                  # the sheet runs out of the picture on this side
+        paper = small[inn[ok, 1], inn[ok, 0]].astype(float)
+        step = paper - small[outn[ok, 1], outn[ok, 0]]
+        if (step > np.maximum(10, 0.15 * paper)).mean() < 0.75:
+            return None
+    fine = []
     for k in range(4):
         c = np.cross(sides[k - 1], sides[k])
         if abs(c[2]) < 1e-9:
-            return (q + 0.5) / f
-        out.append(c[:2] / c[2])
-    out = np.array(out)
-    if np.abs(out - q).max() > 0.08 * max(small.shape):
-        out = q
-    return (out + 0.5) / f
+            return q
+        fine.append(c[:2] / c[2])
+    fine = np.array(fine)
+    return q if np.abs(fine - q).max() > 0.08 * max(small.shape) else fine
+
+
+def tilted(quad: np.ndarray | None) -> bool:
+    """Whether the sheet's corners are clearly off square (opposite sides or corner angles differ)."""
+    if quad is None:
+        return False
+    side = np.roll(quad, -1, 0) - quad
+    n = np.linalg.norm(side, axis=1)
+    u = side / np.maximum(n[:, None], 1e-9)
+    skew = np.abs((u * np.roll(u, -1, 0)).sum(1)).max()          # cosine of the worst corner
+    return bool(skew > 0.035 or max(n[0] / n[2], n[2] / n[0], n[1] / n[3], n[3] / n[1]) > 1.03)
 
 
 def order_corners(q: np.ndarray) -> np.ndarray:
@@ -525,7 +566,8 @@ def bridge_gaps(ink: np.ndarray, sw: float, reading: Reading | None = None, stro
             if d > max(3 * sw, (2.0 if a < 30 and b < 30 else share) * min(li, lj)):
                 continue
             curve, bend = None, 0.0
-            if d <= 2.5 * sw or (a < 50 and b < 50):
+            sharp = not path and d > 2.5 * sw and a + b > 60 and dp.any() and dq.any()      # a corner, not a curve
+            if d <= 2.5 * sw or (a < 50 and b < 50 and not sharp):
                 k = 0.4 * d
                 t = np.linspace(0, 1, max(8, int(d / 2)))[:, None]
                 p1, q1 = (p + k * dp, q + k * dq) if a < 50 and b < 50 else (p + v / 3, q - v / 3)
@@ -540,6 +582,8 @@ def bridge_gaps(ink: np.ndarray, sw: float, reading: Reading | None = None, stro
                     if -2 * sw < s < 1.6 * d and -2 * sw < u < 1.6 * d:
                         curve = np.array([p, p + s * dp, q])
                         bend = 0.8
+            if curve is None and sharp and a < 50 and b < 50:
+                curve, bend = np.array([p, q]), (a + b) / 90.0
             if curve is None and strong and not path and d < 0.5 * reach and a < 100 and b < 100:
                 curve, bend = np.array([p, q]), 3.0
             if curve is not None:
