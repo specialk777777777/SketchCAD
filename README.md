@@ -61,6 +61,36 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
 - Every step is cached (in memory and in `.sketchcad_cache/` next to the project). Editing a
   drawing rebuilds only its step; the rest is reused, also after reopening the project.
 
+### Base drawing, scale and lining up
+
+![Origin and scale set on the base drawing with the magnifier, then the other views laid out around it](docs/lineup_demo.png)
+
+- **File ▸ New project** (Ctrl+N) asks roughly how big the item is and sets the grid (and the STL
+  accuracy) to suit. Any size works, from a stud to a table.
+- The first front view you add is the **base drawing** (marked *base* in the tree). Setup asks for
+  its origin, then its **scale**: drag across something whose real size you know and type that size.
+- Every other drawing **takes its scale and place from the base**: it opens with the base shown next
+  to it, to scale, edges running across like on a drafting sheet. If they match, press **Enter**.
+  If not, click the origin yourself, or use **Line up** (L): drag the other view into place, nudge it
+  with the arrow keys, Shift+wheel to change this drawing's scale.
+- **Scale and line-up** (settings, right) shows how each drawing got its size and how well it matches
+  (*Z lines up*, or *0.4 mm out of line*). Pick any other drawing to show, or *All of this step* for
+  the whole sheet; put it *beside* or *on top*. **Make base** changes the reference.
+- **Scale line** (K) gives any drawing its own scale: a ruler or coin in the photo will do.
+  Dimensions always win over it, and it covers what they leave open.
+
+### Grid, snapping and magnifier
+
+The switches are at the bottom right and in the **View** menu.
+
+- **Grid** (G): mm lines through the origin once the drawing has a size. **Grid…** sets the square and
+  its subdivisions (they show when you zoom in). The rulers read mm too.
+- **Snap lines** (S): points land on corners, edges, line middles, hole centres, pen lines and the
+  edges carried over from the other view. **Snap grid** (Shift+G): on the finest grid line showing,
+  unless a drawn line is closer. Hold **Alt** to place a point freely.
+- **Magnifier** (M): a close-up by the pointer that shows where the point will land and what it caught.
+- **F** fits the drawing and whatever is shown around it in the window.
+
 ### Linked sections and details
 
 - **Section line** (on a main view): drag the cutting line, then pick the section drawing (or add
@@ -98,8 +128,10 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
      round outline becomes an exact circle or ellipse. Turn it off for a view whose lines are
      meant to be slightly off (a gently bowed edge, a deliberate tilt). Raising **Smoothing**
      makes it snap more readily.
-3. **Dimension**: drag between two points and type the real size in mm.
-   Nearly-horizontal drags measure horizontal distance, nearly-vertical ones vertical; hold
+3. **Dimension**: drag between two points, or **click a straight edge or a circle**, and type the
+   real size right on the drawing. It starts with what the drawing measures now; Enter keeps it, Esc
+   drops it. Units and sums work: `2 cm`, `3/8 in`, `20 + 1.5`, and ring sizes: `US 7`, `UK N`, `EU 54`.
+   **Overall width / height** (under the list) dimension the whole outline. Nearly-horizontal drags measure horizontal distance, nearly-vertical ones vertical; hold
    Shift to snap. Double-click a row in the list to edit it.
    - **Ø** (diameter): drag across a circle edge to edge, at any angle. Sets its width *and*
      height at once.
@@ -129,7 +161,7 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
    counts as a speck.
 7. **Build 3D model**, look at the **3D model** tab, then **Print check** and **Send to slicer**
    (see *Printing* below), or **Export…** (Ctrl+E) for a 3MF, STL or STEP file.
-8. In a dimension, **Ring size** turns a US, UK or EU ring size into the inner diameter.
+8. In the full dimension window (the … button), **Ring size** turns a US, UK or EU ring size into the inner diameter.
 9. **Save** keeps everything (images are referenced by path) in a `.json` project file.
    **File ▸ Open recent** lists the last ten projects.
 10. **Undo / Redo** (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y) cover every change to drawings, dimensions,
@@ -332,6 +364,51 @@ drawn shapes change the model:
 - *Invert* plus *Cut through below* 0.5 cuts them right through (openwork);
 - *Wrap* puts them around a band.
 
+### Stones and settings
+
+**Steps ▸ Add a stone…** (Ctrl+Shift+G) adds a gemstone in its setting from sizes alone, no drawing
+needed. It is a step like any other: it cuts the stone's seat out of the model and adds the metal.
+
+![A six-prong centre stone and flush side stones on the example ring](docs/stones_demo.png)
+
+- **Cuts**: round, oval, princess, emerald, cushion, pear, marquise, cabochon, in any size, with the
+  weight in carats for the gem you pick.
+- **Settings**: *prong* (wires in an open basket with two rails), *bezel* (a wall all round),
+  *flush* (sunk level with the metal) and *beads* (sunk, held by small beads, as in pavé). Wire and
+  wall suit the stone's size unless you type your own.
+- **Stand it on the model's surface** finds the metal under the stone and sets the height. *Angle
+  round the ring* puts it at any o'clock. The step's *Repeat* does the rest: around Y for an
+  eternity band, along a path for a row, mirror X for a pair.
+- The build warns when a seat goes through to the inside or hangs over the edge of the metal.
+- Stones show in the 3D view and in shared 3D views, and are never in the print file or STEP.
+
+Prongs and bezels come out straight, ready to be bent or pushed over the stone by the setter.
+
+### Lettering
+
+**Add lettering…** in the *Depth maps* box puts a line of text on a front, side or top view in any font
+on your computer: raised, engraved or cut through, straight onto the view, round a band, or inside
+it (reading the right way from within). It becomes a depth map, so *Move again* lets you drag it.
+
+### Compare the model with the drawings
+
+**Model ▸ Compare model with drawings** (Ctrl+M) lays each step's finished body back over every front, side
+and top drawing: green where they agree, red where you drew material the model lacks, blue where
+the model has extra, with the worst difference in mm and where it is. Steps are the overlap of
+their drawings, so this shows which drawing lost out where two of them disagree. It compares each
+step before rounding, hollowing and depth maps.
+
+### Drawing sheets and shared 3D views
+
+- **Print ▸ Drawing sheet…** (Ctrl+D): front, top, right side and 3/4 views with hidden lines, overall sizes and
+  hole diameters. PDF and SVG are drawn to a standard scale on A4 to A2, Letter or Tabloid; DXF is
+  1:1 in mm. Depth maps aren't drawn.
+- **Print ▸ Share 3D view…** (Ctrl+Shift+E): one file to send to someone. *Web page* opens in any modern browser,
+  offline, with touch. *USDZ* is Apple's format for 3D and AR on an iPhone or iPad. *GLB* is for
+  Android, Windows and Blender.
+- **Print ▸ Export STEP with depth maps…** writes the relief as flat facets (thinned to about 20,000; it
+  tells you how closely). The normal STEP export keeps smooth surfaces and leaves depth maps out.
+
 ### Printing
 
 - **Print check** (Print menu or toolbar) looks at the model the way the printer will: whether
@@ -349,6 +426,9 @@ drawn shapes change the model:
   - **Shrinkage**: scales the print up by that % so it comes out true size after casting;
   - **Minimum wall** for the print check (casting usually needs 0.5 to 0.8 mm);
   - **Slicer file**: 3MF (carries its units, so nothing arrives 25.4× too big or small) or STL;
+  - **Printer X, Y, Z**: a part bigger than this is cut into pieces that fit, with holes for
+    **alignment pegs** across each cut; pieces and pegs are separate objects in the 3MF;
+  - **Casting sprue**: a rod of that thickness under the lowest point;
   - the part is put on the plate (lowest point at height 0), centred.
 - 3MF and STL files are one clean, closed mesh, depth-map relief included; slivers left where two
   surfaces just touch are dropped. The mesh follows the true surface within the **STL accuracy**
@@ -419,7 +499,7 @@ If you drew a view mirrored (e.g. a left side view), tick **Mirror left/right**.
 - **STEP** holds the exact surfaces (planes, cylinders, NURBS), with no triangles at all: use it
   for MatrixGold, Rhino, Fusion and the like, or for any further CAD work.
 - **3MF / STL** are cut into triangles within the **STL accuracy** in Model settings (0.01 mm by
-  default, measured in mm everywhere: earlier versions let curved faces come out up to ten times
+  default; a little more on models over about 200 mm, in step with their size; measured in mm everywhere: earlier versions let curved faces come out up to ten times
   coarser than that), which is finer than casting resin or wax printers resolve. Lower the
   accuracy value for an even finer mesh (bigger file).
 
@@ -427,7 +507,9 @@ If you drew a view mirrored (e.g. a left side view), tick **Mirror left/right**.
 
 ```bash
 python -m sketchcad build myring.sketchcad.json -o ring.3mf -o ring.step --check
+python -m sketchcad build myring.sketchcad.json -o sheet.pdf -o view.html --match   # sheet, 3D view, comparison
 python examples/make_ring_example.py examples/ring   # generate the demo drawings above
+python examples/make_stone_ring.py examples/stones     # the ring with stones set in it
 python examples/make_sweeps.py examples/sweeps        # the sweep and repeat examples
 python examples/make_shapes.py examples/shapes        # coil, wave, chain, cuff, leaf, cup, two-rail band, horn
 ```

@@ -587,9 +587,11 @@ def journal_state(text: str) -> str:
     return ""
 
 
-def draw_rulers(painter, rect, to_scene, unit: str = "px", band: int = 20) -> None:
+def draw_rulers(painter, rect, to_scene, unit: str = "px", band: int = 20, axes=None) -> None:
     """Milled ruler ticks along the top and left edges of a canvas, in scene units.
     rect is the viewport rect; to_scene maps a viewport QPoint to the scene (QGraphicsView.mapToScene).
+    axes: for a unit other than scene units, ((from_scene, to_scene_pos), (same for y)): functions
+    between a scene position along that axis and the unit. The unit may run either way.
     Call it from drawForeground."""
     import math
     from PySide6.QtCore import QPoint, QRectF, Qt
@@ -599,10 +601,6 @@ def draw_rulers(painter, rect, to_scene, unit: str = "px", band: int = 20) -> No
     span = br.x() - tl.x()
     if span <= 0 or rect.width() <= band or rect.height() <= band:
         return
-    raw = span / rect.width() * 80                  # a labelled tick every ~80 px
-    mag = 10 ** math.floor(math.log10(raw))
-    major = next(m * mag for m in (1, 2, 5, 10) if m * mag >= raw)
-    minor = major / 10
     painter.save()
     painter.resetTransform()
     painter.setRenderHint(QPainter.Antialiasing, False)
@@ -612,10 +610,22 @@ def draw_rulers(painter, rect, to_scene, unit: str = "px", band: int = 20) -> No
     for axis in (0, 1):
         a0, a1 = (tl.x(), br.x()) if axis == 0 else (tl.y(), br.y())
         length = rect.width() if axis == 0 else rect.height()
+        s0, s1 = a0, a1
+        if axes:
+            a0, a1 = sorted((axes[axis][0](s0), axes[axis][0](s1)))
+        raw = (a1 - a0) / length * 80                  # a labelled tick every ~80 px
+        if not raw > 0:
+            continue
+        mag = 10 ** math.floor(math.log10(raw))
+        major = next(m * mag for m in (1, 2, 5, 10, 20) if m * mag >= raw)
+        minor = major / 10
         k = math.floor(a0 / minor)
         while k * minor <= a1 and k < math.floor(a0 / minor) + 4000:
             v = k * minor
-            pos = int((v - a0) / (a1 - a0) * length)
+            if axes:
+                pos = int((axes[axis][1](v) - s0) / (s1 - s0) * length)
+            else:
+                pos = int((v - a0) / (a1 - a0) * length)
             is_major = k % 10 == 0
             tick = 10 if is_major else (7 if k % 5 == 0 else 4)
             k += 1
