@@ -51,8 +51,8 @@ jobs:
 
   safari:
     needs: web
-    runs-on: macos-26
-    timeout-minutes: 40
+    runs-on: macos-26-intel   # the arm64 Macs were unavailable three times in a row
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
