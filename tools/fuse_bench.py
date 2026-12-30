@@ -37,7 +37,7 @@ def overlap(field, axes, name):
 def run(name, seed=0, today=False, drop=(), res=128, **kw):
     ims = {k: v for k, v in drawings(name, seed=seed, **kw).items() if k not in drop}
     t = time.time()
-    ds = {k: P.read_drawing(View("", k), k, im) for k, im in ims.items()}
+    ds = {k: P.read_drawing(View("", k, cleanup="auto"), k, im) for k, im in ims.items()}
     r = P.read(ds)
     if today:       # outlines pushed straight through and intersected
         for d in ds.values():

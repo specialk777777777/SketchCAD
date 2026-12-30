@@ -36,6 +36,7 @@ class Fused:
     methods: dict[str, str]
     off: dict[str, float]       # per drawing: share of the outline the model misses or adds
     notes: list[str] = field(default_factory=list)
+    keep_open: list = field(default_factory=list)   # (axis number, 2D distance field) of each hole right through
 
     @property
     def step(self) -> float:
@@ -155,16 +156,20 @@ class Shaper:
             clear = ok & (np.abs(lo - flo) < e) & (np.abs(hi - fhi) < e)
             if clear.sum() > .2 * ok.sum():
                 l2, h2 = _fill(clear, lo, hi)
-                lo, hi = np.where(ok, np.minimum(lo, l2), l2), np.where(ok, np.maximum(hi, h2), h2)
-                return self._calm(lo), self._calm(hi)
+                lo, hi = np.where(clear, lo, l2), np.where(clear, hi, h2)
+                wide = max(2.0, .05 * len(lo))      # a band's width changes gradually: take out more wobble
+                at = np.nonzero(ok)[0]
+                room = np.minimum(np.arange(len(lo)) - at[0], at[-1] - np.arange(len(lo)))
+                w = np.clip(room / (.12 * len(at)) - 1, 0, 1)       # the ends show how the band rounds over: keep those
+                return tuple(w * self._calm(q, wide, .12) + (1 - w) * self._calm(q) for q in (lo, hi))
         return tuple(self._calm(q) for q in _fill(ok, lo, hi))
 
     @staticmethod
-    def _calm(q, sigma=2.0):
+    def _calm(q, sigma=2.0, step=.03):
         """Iron what's left of the pen's wobble out of a width, keeping real steps."""
         s = nd.gaussian_filter1d(q, sigma, mode="nearest")
         jump = np.abs(nd.gaussian_filter1d(q, sigma, order=2, mode="nearest"))
-        keep = nd.maximum_filter1d(jump, int(4 * sigma) | 1) > .03 * max(np.ptp(q), 1e-9)
+        keep = nd.maximum_filter1d(jump, int(4 * sigma) | 1) > step * max(np.ptp(q), 1e-9)
         w = nd.gaussian_filter1d((~keep).astype(float), sigma)
         return q * (1 - w) + s * w
 
@@ -194,8 +199,15 @@ class Shaper:
         if pu is None and pv is None:
             return None
         lo, hi = self.p.lo, self.p.hi
+        own = {}
+        if O is not None:       # the carried outline's own extent, so that it is scaled to fit exactly
+            for a, sd in ((u, O), (v, O.T)):
+                ok, l_, h_ = _span(sd, self.g.a[a], self.g.h)
+                if ok.any():
+                    own[a] = (l_[ok].min(), h_[ok].max())
         def frame(p, a):
-            c0, r0 = (lo[a] + hi[a]) / 2, max((hi[a] - lo[a]) / 2, 1e-6)
+            e0, e1 = own.get(a, (lo[a], hi[a]))
+            c0, r0 = (e0 + e1) / 2, max((e1 - e0) / 2, 1e-6)
             return None if p is None else ((p[0] + p[1]) / 2, np.maximum((p[1] - p[0]) / 2, 1e-3)), c0, r0
         fu, cu, ru = frame(pu, u)
         fv, cv_, rv = frame(pv, v)
@@ -304,10 +316,13 @@ class Shaper:
                     D = np.minimum(D * (r[:, None] if a == u else r[None, :]), cap)
             # squared heights run straight into a rounded edge, so they can be evened out right up to it
             m = (F > 0).astype(float)
-            even = nd.gaussian_filter(np.where(F > 0, D, 0) ** 2, 1.6) / np.maximum(nd.gaussian_filter(m, 1.6), .05)
+            sg = max(1.6, .01 * max(F.shape))
+            even = nd.gaussian_filter(np.where(F > 0, D, 0) ** 2, sg) / np.maximum(nd.gaussian_filter(m, sg), .05)
             inner = np.clip(np.minimum(do, dhole + 3 * h) / (2 * h) - .5, 0, 1)
             halves.append(np.where(F > 0, inner * np.sqrt(even) + (1 - inner) * D, 0))
-        D1, D0 = (halves[i][:, :, None] for i in (0, 1))
+        # carry the heights on past the edge: where the solid ends sideways is for the outline to say
+        out_ = nd.distance_transform_edt(F <= 0, return_distances=False, return_indices=True)
+        D1, D0 = (halves[i][tuple(out_)][:, :, None] for i in (0, 1))
         def col(D, H):      # height difference -> roughly the distance to the slanted surface
             gx, gy = np.gradient(D[:, :, 0], h)
             return (D - H) / np.sqrt(1 + np.minimum(nd.gaussian_filter(gx * gx + gy * gy, 1), 25))[:, :, None]
@@ -341,6 +356,9 @@ class Shaper:
             return "box"
         if len(seen) == 2:      # the missing drawing decides nothing: assume it is round that way
             missing = next(k for k in AXES if k not in seen)
+            u, v = (self.p.hi[a] - self.p.lo[a] for a in AXES[missing])
+            if max(rd.values()) < 0.9 and max(u, v) > 1.25 * min(u, v):
+                return "box"        # clearly wider than deep: a bar, not a round post
             if max(rd.values()) < 0.9:
                 return "along " + ({"x", "y", "z"} - set(AXES[missing])).pop()
         # carry the roundest outline; when several are round, along the longest side
@@ -377,12 +395,63 @@ def _complete(sd: np.ndarray, loops: list[np.ndarray], h: float):
         n = (np.abs(np.hypot(A[:, 0] - x, A[:, 1] - y) - R) < tol).mean()
         if n > hit and R < .7 * size:
             best, hit = (x + c[0], y + c[1], R), n
-    return sd if hit < .55 else (best, sd)
+    if hit < .55:
+        return sd
+    for _ in range(3):      # settle it on all the points that agree
+        e = np.hypot(own[:, 0] - best[0], own[:, 1] - best[1]) - best[2]
+        q = own[np.abs(e) < 1.5 * tol] - c
+        x, y, k = np.linalg.lstsq(np.c_[2 * q, np.ones(len(q))], (q ** 2).sum(1), rcond=None)[0]
+        best = (x + c[0], y + c[1], float(np.sqrt(max(k + x * x + y * y, 1e-9))))
+    off = np.abs(np.hypot(own[:, 0] - best[0], own[:, 1] - best[1]) - best[2])
+    return best, sd, bool((off < .03 * size).mean() > .9)
+
+
+def _pinches() -> np.ndarray:
+    """For each of the 256 in/out patterns of a cell's corners: does the solid (or the space around
+    it) only hang together there by an edge or a point? Such spots make a mesh that isn't a solid."""
+    near = [[b for b in range(8) if bin(a ^ b).count("1") == 1] for a in range(8)]
+    bad = np.zeros(256, bool)
+    for c in range(256):
+        for want in (1, 0):
+            left = {k for k in range(8) if (c >> k & 1) == want}
+            if left:
+                todo = [left.pop()]
+                while todo:
+                    for b in near[todo.pop()]:
+                        if b in left:
+                            left.discard(b); todo.append(b)
+                bad[c] |= bool(left)
+    return bad
+
+
+def solid_field(f: np.ndarray) -> np.ndarray:
+    """Close the pinch points in a distance field with the least possible change."""
+    f = np.where(f == 0, 1e-7, f).astype(np.float32)
+    bad = _pinches()
+    off = np.array([(k & 1, k >> 1 & 1, k >> 2 & 1) for k in range(8)])
+    eps = 1e-3 * max(float(np.abs(f).max()), 1e-6)
+    for it in range(60):
+        s = (f > 0).astype(np.uint8)
+        c = np.zeros(tuple(n - 1 for n in f.shape), np.uint8)
+        for k, o in enumerate(off):
+            c |= s[tuple(slice(o[d], f.shape[d] - 1 + o[d]) for d in range(3))] << k
+        q = np.argwhere(bad[c])
+        if not len(q):
+            break
+        at = q[:, None] + off[None]
+        v = f[at[..., 0], at[..., 1], at[..., 2]]
+        # flip the corner nearest the surface; if that keeps going round, only ever add metal
+        w = np.abs(v) if it < 25 else np.where(v < 0, -v, np.inf)
+        at = at[np.arange(len(q)), w.argmin(1)]
+        at = np.unique(at, axis=0)
+        old = f[at[:, 0], at[:, 1], at[:, 2]]
+        f[at[:, 0], at[:, 1], at[:, 2]] = np.where(old > 0, -eps, eps)
+    return f
 
 
 def surface_nets(f: np.ndarray, axes: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
     """Closed triangle mesh of f = 0 (positive inside), one vertex per boundary cell."""
-    f = np.where(f == 0, 1e-7, f)
+    f = solid_field(f)
     s = f > 0
     c = np.zeros(tuple(n - 1 for n in f.shape), np.int8)
     corners = [(i, j, k) for i in (0, 1) for j in (0, 1) for k in (0, 1)]
@@ -440,7 +509,7 @@ def fuse(r: Reading, res: int = 160, blend: float | None = None, shapes: dict[st
     shapes = shapes or {}
     L = max(hi for _, hi in r.size.values())
     blend = 0.02 * L if blend is None else blend
-    through = {k: [o.region for o in r.openings if o.kind == k and o.through] for k in r.drawings}
+    through = {k: [o.region for o in r.openings if o.kind == k and r.clear(o)] for k in r.drawings}
     # every drawing's whole outline, minus what you can see through
     hull = {k: g.raster(outline(d, [i for i in d.regions if i not in through[k]]), AXES[k]) for k, d in r.drawings.items()}
     body, methods, notes = None, {}, []
@@ -454,19 +523,25 @@ def fuse(r: Reading, res: int = 160, blend: float | None = None, shapes: dict[st
             if not ids:
                 sds[k] = None
                 continue
-            loops = outline(d, ids, open_=through[k])
+            loops = outline(d, ids, open_=through[k], join=True)
             sd = g.raster(loops, AXES[k])
             got = _complete(sd, loops, h) if len(d.regions) > 1 and loops else sd
             if isinstance(got, tuple):
-                (x, y, R), sd = got
+                (x, y, R), sd, neat = got
                 A, B = np.meshgrid(g.a[AXES[k][0]], g.a[AXES[k][1]], indexing="ij")
                 disc = R - np.hypot(A - x, B - y)
                 # only under other parts, and never into an opening
-                new = (disc > h) & (sd < -h)
+                t = max(h, .03 * R)     # slivers along the edge are only the hand's wobble
+                new = (disc > t) & (sd < -t)
                 hidden = new & (hull[k] > 0)
                 # what's missing must lie under other parts (or in the part's own opening), not on bare paper
-                if new.sum() and (hidden.sum() + ((hull[k] <= 0) & nd.binary_fill_holes(hull[k] > 0) & new).sum()) > .93 * new.sum():
+                through_it = (hull[k] <= 0) & nd.binary_fill_holes(hull[k] > 0) & new
+                if hidden.sum() + through_it.sum() >= .93 * new.sum():
                     sd = np.maximum(sd, np.minimum(disc, hull[k]))
+                    if neat and through[k]:     # a ring's outside: the true circle, all the way round
+                        inner = g.raster(outline(d, through[k]), AXES[k])
+                        sd = np.minimum(disc, -inner)
+                        hull[k] = np.maximum(hull[k], sd)
                     if hidden.sum() > .02 * (sd > 0).sum():
                         partly.add(k)
             sds[k] = sd
@@ -474,15 +549,20 @@ def fuse(r: Reading, res: int = 160, blend: float | None = None, shapes: dict[st
             lo, hi = np.min([q.lo for q in seen], 0), np.max([q.hi for q in seen], 0)
             ends[k] = tuple(any(q.open_ends[e] and abs((q.lo if e % 2 == 0 else q.hi)[e // 2] - (lo if e % 2 == 0 else hi)[e // 2]) < 2 * h
                                 for q in seen) for e in range(4))
-        holed = [o.kind for o in r.openings if o.parent == j and o.through and sds.get(o.kind) is not None]
+        holed = [o.kind for o in r.openings if o.parent == j and r.clear(o) and sds.get(o.kind) is not None]
         # a loop drawn as a ring around an opening shared with a neighbour counts too
         f, how = Shaper(g, p, sds, hull, ends, holed, partly).build(shapes.get(p.name, "auto"))
         methods[p.name] = how
+        for o in r.openings:        # drilled through this part only
+            if o.parent == j and o.through and not r.clear(o):
+                sd = g.raster(outline(r.drawings[o.kind], [o.region]), AXES[o.kind])
+                f = np.minimum(f, -np.expand_dims(sd, "xyz".index(({"x", "y", "z"} - set(AXES[o.kind])).pop())))
         fields.append(f)
         body = f if body is None else _smooth_max(body, f, blend)
     for k, sd in hull.items():
         ax = "xyz".index(({"x", "y", "z"} - set(AXES[k])).pop())
-        body = np.minimum(body, np.expand_dims(sd + (.35 * h if sd.max() > 0 else 0), ax))
+        # the base drawing's outline rules; the others disagree with it by a pen's width here and there
+        body = np.minimum(body, np.expand_dims(sd + (.35 * h if k == r.base else max(.35 * h, .012 * L)), ax))
     for o in r.openings:
         if o.through:
             continue
@@ -518,5 +598,10 @@ def fuse(r: Reading, res: int = 160, blend: float | None = None, shapes: dict[st
         sil = (body > 0).any("xyz".index(({"x", "y", "z"} - set(AXES[k])).pop()))
         want = sd > 0
         edge = (sil ^ want) & (np.abs(sd) > .75 * h)
+        for o in r.openings:    # a hole drilled through one part may or may not show what lies behind it
+            if o.kind == k and o.through and not r.clear(o):
+                edge &= g.raster(outline(r.drawings[k], [o.region]), AXES[k]) < -h
         off[k] = float(edge.sum() / max(1, want.sum()))
-    return Fused(v, f, body, axes, methods, off, notes)
+    clear = [("xyz".index(({"x", "y", "z"} - set(AXES[o.kind])).pop()),
+              g.raster(outline(r.drawings[o.kind], [o.region]), AXES[o.kind]).astype(np.float32)) for o in r.openings if r.clear(o)]
+    return Fused(v, f, body, axes, methods, off, notes, clear)

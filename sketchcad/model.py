@@ -298,6 +298,19 @@ class PrintSettings:
 
 
 @dataclass
+class PartsSettings:
+    """Drawings to model in one go (parts.py, fuse.py, castable.py): what the user corrected."""
+    size: dict = field(default_factory=dict)        # overall mm per direction, {"x": 21.0}; missing = from the drawings
+    # What an enclosed area really is: [view id, x, y (picture pixels), "solid" | "hole" | "recess", depth mm]
+    marks: list = field(default_factory=list)
+    shapes: dict = field(default_factory=dict)      # part name -> fuse.SHAPES, where the automatic choice is wrong
+    blend: float = -1.0         # mm fillet where parts meet; -1 = 2 % of the size
+    min_wall: float = 0.8       # mm
+    thicken: bool = True        # grow anything thinner to min_wall
+    detail: int = 200           # samples along the longest side
+
+
+@dataclass
 class Project:
     views: list[View] = field(default_factory=list)
     units: str = "mm"
@@ -308,6 +321,7 @@ class Project:
     # drawing without its own takes its scale and place from it. "" = none (older projects).
     base: str = ""
     workspace: Workspace = field(default_factory=Workspace)
+    parts: PartsSettings = field(default_factory=PartsSettings)
     path: Optional[str] = None  # where the project file lives (not saved)
 
     # ---- lookups
@@ -331,7 +345,8 @@ class Project:
         base = os.path.dirname(os.path.abspath(self.path)) if self.path else None
         out = {"version": 3, "units": self.units, "settings": asdict(self.settings),
                "steps": [asdict(s) for s in self.steps], "print": asdict(self.print),
-               "base": self.base, "workspace": asdict(self.workspace), "views": []}
+               "base": self.base, "workspace": asdict(self.workspace),
+               "parts": asdict(self.parts), "views": []}
         for v in self.views:
             d = asdict(v)
             if base:
@@ -393,5 +408,7 @@ class Project:
         pset = PrintSettings(**{k: v for k, v in data.get("print", {}).items() if k in pknown})
         wknown = set(Workspace.__dataclass_fields__)
         work = Workspace(**{k: v for k, v in data.get("workspace", {}).items() if k in wknown})
-        return cls(base=data.get("base", ""), workspace=work, views=views, units=data.get("units", "mm"), settings=settings, steps=steps, print=pset,
+        qknown = set(PartsSettings.__dataclass_fields__)
+        parts = PartsSettings(**{k: v for k, v in data.get("parts", {}).items() if k in qknown})
+        return cls(parts=parts, base=data.get("base", ""), workspace=work, views=views, units=data.get("units", "mm"), settings=settings, steps=steps, print=pset,
                    path=path)

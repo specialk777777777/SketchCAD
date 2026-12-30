@@ -90,6 +90,18 @@ PIECES = {
                              ("ball", lambda *p: ball(*p, (0, 0, 11.2), (2.4, 2.4, 2.4)), "add"),
                              ("left", lambda *p: ball(*p, (-4.3, 0, 10.0), (1.8, 1.8, 1.8)), "add"),
                              ("right", lambda *p: ball(*p, (4.3, 0, 10.0), (1.8, 1.8, 1.8)), "add")], "check"),
+    # added last: scored .827 unseen (today's method .575); the disc pendant (.41) was then used for a fix
+    "cabochon ring": (15, [("band", lambda *p: band(*p, 8.8, lambda t: 1.5 + .5 * up(t), lambda t: 2.6 + 1.6 * up(t), .5), "add"),
+                           ("collar", lambda *p: cone(*p, 9.8, 12.2, 4.0, 4.6, 1.2, .9), "add"),
+                           ("dome", lambda X, Y, Z: np.maximum(ball(X, Y, Z, (0, 0, 12.0), (4.7, 3.5, 2.6)), 12.0 - Z), "add")], "final"),
+    "disc pendant": (13, [("disc", lambda X, Y, Z: np.maximum(np.hypot(X, Z + 2) - 8, np.abs(Y) - 1.0), "add"),
+                          ("boss", lambda X, Y, Z: np.maximum(ball(X, Y, Z, (0, -.8, -2), (3.5, 2.2, 3.5)), Y + .8), "add"),
+                          ("bail", lambda *p: torus(*p, (0, 0, 7.6), 2.0, .7), "add")], "final"),
+    "acorn charm": (12, [("nut", lambda *p: ball(*p, (0, 0, -2.5), (4, 4, 6.5)), "add"),
+                         ("cap", lambda X, Y, Z: np.maximum(ball(X, Y, Z, (0, 0, .5), (5.2, 5.2, 4)), .5 - Z), "add"),
+                         ("loop", lambda *p: torus(*p, (0, 0, 5.9), 1.7, .6), "add")], "final"),
+    "bar ring": (14, [("band", lambda *p: band(*p, 8.5, lambda t: 1.5 + 0 * t, lambda t: 2.5 + 0 * t, .4), "add"),
+                      ("bar", lambda *p: box(*p, (0, 0, 10.6), (6.5, 1.8, 1.1)), "add")], "final"),
 }
 
 

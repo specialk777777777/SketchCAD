@@ -34,6 +34,37 @@ If your system `python3` is newer (Fedora 44+ ships 3.15), use `python3.13` as a
 
 ## How to use it
 
+### Drawings to model: the quick way
+
+![Sketches on the left, the solids made from them on the right](docs/parts_demo.png)
+
+(Simulated hand drawings from `tools/fuse_pieces.py`; the number is the overlap with the true shape.)
+
+**Model > Drawings to model** (Ctrl+M) goes from sketches to a castable solid without steps or
+origins. Pick two or three photos, or one sheet with all the drawings on it. The program:
+
+1. works out which drawing is front, side and top;
+2. finds the parts (band, head, loop...) and matches each one across the drawings. The same colour
+   means the same part;
+3. shapes each part from what all the drawings show of it, including how the edges round over, and
+   melts the parts together with a small fillet;
+4. makes it castable: thickens walls under the minimum (0.8 mm unless you change it), fills closed
+   hollows, warns about loose pieces and heavy spots, and suggests where the sprue goes.
+
+Click an area in a drawing to say what it is: solid, a hole right through, or a recess of a certain
+depth. Type an overall size on the right, or use dimensions you put on the drawings. Then **Export
+for casting** writes STL or 3MF. For exact CAD work (STEP, sections, sweeps, depth maps), use the
+steps below.
+
+What helps most when you draw, biggest effect first:
+
+- **Draw the line where two parts meet**, in every drawing that shows it. Without a line between
+  head and band the band can come out as wide as the head.
+- **Close your outlines.** Small gaps are repaired, but not always the right way.
+- **Steady lines matter more than exact proportions.** Drawings that disagree by 10% are fine.
+- **Draw the side view.** Its bottom end shows how the band rounds over. A top view helps too.
+- On one sheet, put the top view above the front and the side view next to it, with space between.
+
 ### Steps: build the model one sketch set at a time
 
 The tree on the left is the model's history. Each **step** is a set of drawings that makes one
@@ -493,6 +524,7 @@ If you drew a view mirrored (e.g. a left side view), tick **Mirror left/right**.
 ### Command line
 
 ```bash
+python -m sketchcad cast sheet.jpg -o ring.stl --height 25    # photos straight to a castable solid
 python -m sketchcad build myring.sketchcad.json -o ring.3mf -o ring.step --check
 python examples/make_ring_example.py examples/ring   # generate the demo drawings above
 python examples/make_sweeps.py examples/sweeps        # the sweep and repeat examples
@@ -501,6 +533,8 @@ python examples/make_shapes.py examples/shapes        # coil, wave, chain, cuff,
 
 ## Limits of this first version
 
+- **Drawings to model** makes a mesh (STL, 3MF), not STEP. It reads front, side and top drawings
+  only: anything none of them shows, such as the depth of a stone seat, is a guess you can correct.
 - Views are combined by intersection, so a hollow or groove that no view shows as an outline
   (for example an inside pocket you only drew with dashed hidden lines) won't appear. Sections
   with a revolve axis are the way to get grooves and profiles into round parts.

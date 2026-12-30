@@ -1947,6 +1947,8 @@ class MainWindow(QMainWindow):
         mm.addAction(act("Check drawings", self.check_drawings, "Ctrl+K"))
         mm.addAction(act("Set origins…", lambda: self.start_origin_setup(), "Ctrl+Shift+O",
                          "Go through the drawings and click each one's origin"))
+        mm.addAction(act("Drawings to model…", self.drawings_to_model, "Ctrl+M",
+                         "Read front, side and top drawings as matching parts and make a castable solid in one go"))
         mm.addAction(act("Build 3D model", self.build_model))
         mm.addAction(act("Model settings…", self.model_settings, "Ctrl+,"))
         mm.addAction(act("Clear build cache", self.clear_cache))
@@ -2059,6 +2061,8 @@ class MainWindow(QMainWindow):
         tb.addAction(act("Check drawings", self.check_drawings, tip="List missing sizes, disagreements between views and other problems"))
         tb.addAction(act("Model settings", self.model_settings, tip="Loft blending, edge rounding, export accuracy"))
         self.build_action = act("Build 3D model", self.build_model, "Ctrl+B")
+        tb.addAction(act("Drawings to model", self.drawings_to_model, tip="Read front, side and top drawings as matching parts "
+                         "and make a castable solid in one go: no steps, no origins to set"))
         tb.addAction(self.build_action)
         tb.widgetForAction(self.build_action).setObjectName("primary")
         tb.addAction(act("Export…", lambda: self.export(None), "Ctrl+E",
@@ -3700,6 +3704,45 @@ class MainWindow(QMainWindow):
             self.start_origin_setup(new_views)
         else:
             self.statusBar().showMessage("Check each view's Kind on the right, then add dimensions with the Dimension tool.")
+
+    def drawings_to_model(self):
+        """The one-go route: photos in, castable solid out (parts_ui.py)."""
+        from .pipeline import usable_views
+        if len(usable_views(self.project)) < 2:
+            files, _ = QFileDialog.getOpenFileNames(
+                self, "Choose the drawings: two or three photos, or one sheet with all of them", "",
+                "Images (*.png *.jpg *.jpeg *.tif *.tiff *.bmp *.webp)")
+            if not files or not self.add_photo_set(files):
+                return
+        from .parts_ui import PartsWindow
+        dlg = PartsWindow(self, self.project, Preview3D())
+        dlg.changed.connect(self._mark_dirty)
+        dlg.exec()
+
+    def add_photo_set(self, files) -> bool:
+        """Add photos (or one sheet) as front, side and top drawings, worked out from the pictures."""
+        from .pipeline import views_from_photos
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            views, why = views_from_photos(list(files))
+        except ValueError as ex:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Drawings to model", str(ex))
+            return False
+        QApplication.restoreOverrideCursor()
+        if len(views) < 2:
+            QMessageBox.information(self, "Drawings to model", "Only one drawing was found in that picture. Pick photos "
+                                    "of at least two sides, or a sheet with the views apart from each other.")
+            return False
+        for v in views:
+            v.step = self.current_step.id
+        self.project.views += views
+        self.project.base = views[0].id
+        self._cur_view = views[0].id
+        self._mark_dirty()
+        self._refresh_tree()
+        self.statusBar().showMessage(f"Found {', '.join(v.kind for v in views)}, told apart by {why}.", 12000)
+        return True
 
     def open_dialog(self):
         p, _ = QFileDialog.getOpenFileName(self, "Open project", "", "SketchCAD project (*.json)")
