@@ -4850,4 +4850,17 @@ def run(project_path: str | None = None) -> int:
     app.setWindowIcon(QIcon(P.app_icon(_icon_glyph)))
     w = MainWindow(project_path)
     w.show()
-    return app.exec()
+    code = app.exec()
+    dispose(app, w)
+    return code
+
+
+def dispose(app, w) -> None:
+    """Take the window apart while OpenGL is still there; left to the interpreter's shutdown, the
+    software OpenGL on Windows can crash on the way out."""
+    if w._thread is not None:                    # still building: its thread needs the window
+        return
+    from PySide6.QtCore import QEvent
+    w.deleteLater()
+    app.sendPostedEvents(None, QEvent.DeferredDelete)
+    app.processEvents()

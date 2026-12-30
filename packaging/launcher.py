@@ -24,7 +24,7 @@ def self_test(project: str, shot: str) -> int:
 
     from PySide6.QtWidgets import QApplication
     from sketchcad import petrel_qt as P
-    from sketchcad.app import EXTRA_QSS, MainWindow
+    from sketchcad.app import EXTRA_QSS, MainWindow, dispose
     app = QApplication(sys.argv[:1])
     P.apply(app, EXTRA_QSS)
     print("self test: opening the window", flush=True)
@@ -42,6 +42,10 @@ def self_test(project: str, shot: str) -> int:
         time.sleep(0.02)
     ok = w.shape is not None and w.preview.gl is not None and w.grab().save(shot)
     print("self test:", "built, picture saved" if ok else "FAILED", flush=True)
+    w._ok_to_leave = lambda: True               # no question about unsaved changes
+    w.close()
+    dispose(app, w)
+    print("self test: closed", flush=True)
     return 0 if ok else 1
 
 
@@ -49,7 +53,7 @@ def run() -> int:
     from sketchcad import lite
     lite.install()
     if len(sys.argv) == 4 and sys.argv[1] == "--self-test":
-        os._exit(self_test(*sys.argv[2:]))  # the window would ask about unsaved changes
+        return self_test(*sys.argv[2:])         # and leaves the way the app does, to test that too
     from sketchcad.cli import main
     return main()
 
