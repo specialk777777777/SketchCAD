@@ -109,18 +109,19 @@ class SettingsDialog(QDialog):
         self.samples.setValue(st.loft_samples)
         self.samples.setToolTip("Intermediate sections in a loft. More = truer blend, slower build.")
         self.fillet = QDoubleSpinBox()
-        self.fillet.setRange(0, 50)
+        self.fillet.setRange(0, 5000)
         self.fillet.setDecimals(2)
         self.fillet.setSuffix(" mm")
         self.fillet.setValue(st.fillet)
         self.fillet.setToolTip("Round every edge of the finished model (0 = off)")
         self.tol = QDoubleSpinBox()
-        self.tol.setRange(0.001, 1)
+        self.tol.setRange(0.001, 10)
         self.tol.setDecimals(3)
         self.tol.setSingleStep(0.005)
         self.tol.setSuffix(" mm")
         self.tol.setValue(st.stl_tolerance)
-        self.tol.setToolTip("Largest gap between the STL triangles and the true surface")
+        self.tol.setToolTip("Largest gap between the STL triangles and the true surface.\n"
+                            "Models over about 200 mm use a little more, in step with their size.")
         self.blob = QDoubleSpinBox()
         self.blob.setRange(0, 5)
         self.blob.setDecimals(2)
@@ -1257,7 +1258,8 @@ class Preview3D(QWidget):
         self.mesh_item.meshDataChanged()
         self.mesh_item.update()
 
-    def show_mesh(self, verts: np.ndarray, faces: np.ndarray, size_text: str, volume: float | None = None):
+    def show_mesh(self, verts: np.ndarray, faces: np.ndarray, size_text: str, volume: float | None = None,
+                  stones=()):
         self._size_text, self._volume = size_text, volume
         self._update_info()
         if self.gl is None:
@@ -1275,6 +1277,18 @@ class Preview3D(QWidget):
         self.mesh_item = gl.GLMeshItem(meshdata=md, smooth=True, shader=_metal_shader(),
                                        color=(*self.lighting.colour, 1.0), drawEdges=False)
         self.gl.addItem(self.mesh_item)
+        for it in getattr(self, "stone_items", []):
+            self.gl.removeItem(it)
+        self.stone_items = []
+        for s in stones:
+            sv, sf, sn = shaded(s.verts, s.faces, 8.0)
+            smd = gl.MeshData(vertexes=(sv - c).astype(np.float32), faces=sf)
+            smd._vertexNormals = sn.astype(np.float32)
+            # Alpha 0.7 tells the shader it's a stone (0.5 = flagged by the print check, 1 = metal).
+            it = gl.GLMeshItem(meshdata=smd, smooth=True, shader=_metal_shader(), color=(*s.colour, 0.7), drawEdges=False)
+            it.setGLOptions("opaque")
+            self.gl.addItem(it)
+            self.stone_items.append(it)
         ext = float(np.ptp(verts, axis=0).max())
         self._ext = ext
         if self.grid is not None:
@@ -1360,8 +1374,14 @@ def _metal_shader():
                         c = v_color.rgb * (amb + 0.5 * keyS * dif + envS * sky * sky)
                             + vec3(1.0, 0.95, 0.85) * (keyS * k + rimS * rm);
                     }
+                    if (v_color.a > 0.6 && v_color.a < 0.8 && mode < 0.5) {   // a stone
+                        float f = pow(1.0 - abs(n.z), 3.0);
+                        float s = 0.5 + 0.5 * sin(r.x * 9.0 + r.y * 11.0 + n.z * 7.0);
+                        c = v_color.rgb * (0.25 + 0.6 * s * s + 0.4 * (0.5 + 0.5 * dot(r, up)))
+                            + vec3(keyS * pow(max(dot(r, key), 0.0), gloss) + 0.5 * f);
+                    }
                     c = min(c * expo, vec3(1.0));
-                    if (v_color.a < 0.99) {                               // print check: too thin
+                    if (v_color.a < 0.6) {                               // print check: too thin
                         float l = dot(c, vec3(0.3, 0.5, 0.2));
                         c = mix(vec3(0.95, 0.1, 0.06) * (0.35 + 0.9 * l), c, 0.15);
                     }
@@ -1374,7 +1394,7 @@ def _metal_shader():
 
 # ----------------------------------------------------------------------------- background build
 class BuildWorker(QObject):
-    done = Signal(object, object, object, object)  # shape (or None), Issues, step results, relief mesh
+    done = Signal(object, object, object, object, object)  # shape (or None), Issues, step results, relief mesh, stones
     progress = Signal(str)
 
     def __init__(self, project: Project, upto: str | None = None):
@@ -1390,12 +1410,12 @@ class BuildWorker(QObject):
         except Exception:
             issues = [Issue("warning", None, "The drawing check itself failed:\n" + traceback.format_exc())]
         if any(i.level == "error" for i in issues):
-            self.done.emit(None, issues, [], None)
+            self.done.emit(None, issues, [], None, [])
             return
         try:
             res = build_report(self.project, upto=self.upto, progress=self.progress.emit)
             issues += [Issue("warning", None, w) for w in res.warnings]
-            self.done.emit(res.shape, issues, res.steps, res.relief_mesh)
+            self.done.emit(res.shape, issues, res.steps, res.relief_mesh, res.stones)
         except Exception as ex:
             msg = str(ex) if isinstance(ex, BuildError) else traceback.format_exc()
             self.done.emit(None, issues + [Issue("error", None, msg)], [], None)
@@ -1408,6 +1428,7 @@ class MainWindow(QMainWindow):
         self.project = Project()
         self.shape = None
         self.relief_mesh = None
+        self.stones, self._steps_built = [], []
         self._pmesh = None
         self._build_issues = []
         self.dirty = False
@@ -1556,11 +1577,15 @@ class MainWindow(QMainWindow):
         mm.addAction(act("Set origins…", lambda: self.start_origin_setup(), "Ctrl+Shift+O",
                          "Go through the drawings and click each one's origin"))
         mm.addAction(act("Build 3D model", self.build_model))
+        mm.addAction(act("Compare model with drawings", self.match_check, "Ctrl+M",
+                         "Lay the finished model back over every drawing and mark where they differ"))
         mm.addAction(act("Model settings…", self.model_settings, "Ctrl+,"))
         mm.addAction(act("Clear build cache", self.clear_cache))
         sm = self.menuBar().addMenu("&Steps")
         sm.addAction(act("New step", self.add_step))
         sm.addAction(act("Add images to a new step…", self.add_images_new_step, "Ctrl+Shift+I"))
+        sm.addAction(act("Add a stone…", self.add_stone, "Ctrl+Shift+G",
+                         "A gemstone in a prong, bezel, flush or bead setting: seat cut, setting added"))
         sm.addAction(act("Build to selected step", self.build_to_here))
         sm.addAction(act("Delete step", self.delete_step))
         vm = self.menuBar().addMenu("&View")
@@ -1653,6 +1678,13 @@ class MainWindow(QMainWindow):
         pm.addSeparator()
         for label, fmt in (("Export 3MF…", "3mf"), ("Export STL…", "stl"), ("Export STEP…", "step")):
             pm.addAction(act(label, lambda _=False, f=fmt: self.export(f)))
+        pm.addAction(act("Export STEP with depth maps…", self.export_step_relief,
+                         tip="Flat facets instead of smooth surfaces, so the depth maps are in the file"))
+        pm.addSeparator()
+        pm.addAction(act("Drawing sheet…", self.export_sheet, "Ctrl+D",
+                         "Front, top, side and 3/4 views with sizes: PDF or SVG to scale, DXF 1:1"))
+        pm.addAction(act("Share 3D view…", self.share_view, "Ctrl+Shift+E",
+                         "One file anyone can open: a web page, USDZ for iPhone and iPad, or GLB"))
         pm.addAction(act("Open in viewer", self.open_in_viewer, tip="Open the print file in your default 3D viewer"))
 
     # ---- origin setup: the first step for every new drawing
@@ -1817,7 +1849,7 @@ class MainWindow(QMainWindow):
         self.s_off = []
         for ax in "XYZ":
             sp = QDoubleSpinBox()
-            sp.setRange(-1000, 1000)
+            sp.setRange(-100000, 100000)
             sp.setDecimals(3)
             sp.setSuffix(" mm")
             sp.valueChanged.connect(self.on_step_props)
@@ -1872,25 +1904,25 @@ class MainWindow(QMainWindow):
         self.s_alt.setSuffix("°")
         self.s_alt.setToolTip("Along a path: turn every other copy this much about the path (90° = chain links)")
         self.s_spacing = QDoubleSpinBox()
-        self.s_spacing.setRange(0.01, 1000)
+        self.s_spacing.setRange(0.01, 100000)
         self.s_spacing.setDecimals(2)
         self.s_spacing.setSuffix(" mm")
         self.s_spacing.setToolTip("Rows: distance between copies (the row is centred on where it was drawn)")
         self.s_round = QDoubleSpinBox()
-        self.s_round.setRange(0, 50)
+        self.s_round.setRange(0, 5000)
         self.s_round.setDecimals(2)
         self.s_round.setSuffix(" mm")
         self.s_round.setSpecialValueText("off")
         self.s_round.setToolTip("Round every edge of this step's own body")
         self.s_join = QDoubleSpinBox()
-        self.s_join.setRange(0, 50)
+        self.s_join.setRange(0, 5000)
         self.s_join.setDecimals(2)
         self.s_join.setSuffix(" mm")
         self.s_join.setSpecialValueText("off")
         self.s_join.setToolTip("Round the seam where this step meets the model above it: a head blended into\n"
                                "its shank, a soft-edged cut")
         self.s_hollow = QDoubleSpinBox()
-        self.s_hollow.setRange(0, 50)
+        self.s_hollow.setRange(0, 5000)
         self.s_hollow.setDecimals(2)
         self.s_hollow.setSuffix(" mm wall")
         self.s_hollow.setSpecialValueText("solid")
@@ -1909,6 +1941,9 @@ class MainWindow(QMainWindow):
         f.addRow("Round the join", self.s_join)
         f.addRow("Hollow", self.s_hollow)
         f.addRow("Open side", self.s_open)
+        self.s_stone = QPushButton("Stone and setting…")
+        self.s_stone.clicked.connect(self.edit_stone)
+        f.addRow(self.s_stone)
         hint = QLabel("Each step's drawings make one body, which is added to, cut from or intersected with "
                       "the steps above it. Mark the model's centre with the Origin tool on each drawing so "
                       "steps line up; use Move only for a final nudge. Changing a step rebuilds only that "
@@ -1991,7 +2026,7 @@ class MainWindow(QMainWindow):
         self.f_turns.setToolTip("A closed path: go round this many times (with a Rise: a coil, a spring, a\n"
                                 "spiral ring). 1 = once round.")
         self.f_rise = QDoubleSpinBox()
-        self.f_rise.setRange(-1000, 1000)
+        self.f_rise.setRange(-100000, 100000)
         self.f_rise.setDecimals(2)
         self.f_rise.setSuffix(" mm")
         self.f_rise.setToolTip("Lift the path this far out of its drawing's plane from start to end, evenly\n"
@@ -2173,12 +2208,16 @@ class MainWindow(QMainWindow):
         b_stamp.setToolTip("Use a line drawing (a monogram, a motif, a cut-out pattern) as a depth map:\n"
                            "its filled shapes or its lines are raised, engraved or cut through, like any depth map")
         b_stamp.clicked.connect(self.add_stamp)
+        b_text = QPushButton("Add lettering…")
+        b_text.setToolTip("A line of text in any installed font: raised, engraved or cut through, straight on or round a band")
+        b_text.clicked.connect(self.add_lettering)
         b_del = QPushButton("Remove")
         b_del.clicked.connect(self.remove_relief)
         row.addWidget(b_add)
         row.addWidget(b_stamp)
         row.addWidget(b_del)
         lay.addLayout(row)
+        lay.addWidget(b_text)
 
         f = QFormLayout()
         def dsp(lo, hi, dec, step, suffix="", tip=""):
@@ -2449,30 +2488,62 @@ class MainWindow(QMainWindow):
         else:
             ink, f = view_ink(sview, gray)
             m = cv2.resize(ink, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_LINEAR) if f < 1 else ink
-        ys, xs = np.nonzero(m)
-        if len(xs) == 0:
+        if not m.any():
             QMessageBox.warning(self, "Stamp", "No shapes found in that drawing. Try a crop or 'Close gaps' on it.")
             return
-        pad = 8
-        x0, x1 = max(0, xs.min() - pad), min(m.shape[1], xs.max() + pad + 1)
-        y0, y1 = max(0, ys.min() - pad), min(m.shape[0], ys.max() + pad + 1)
-        m = m[y0:y1, x0:x1]
-        # Smooth the pixel steps off the edge (a 1-2 px ramp): the relief's walls come out clean.
-        m = cv2.GaussianBlur(m, (0, 0), 1.0)
+        from .relief import stamp_png
         folder = os.path.dirname(os.path.abspath(self.project.path)) if self.project.path else os.path.dirname(v.image_path)
         base = os.path.splitext(os.path.basename(sview.image_path))[0]
-        out = os.path.join(folder, f"{base}-stamp.png")
-        k = 1
-        while os.path.exists(out):
-            k += 1
-            out = os.path.join(folder, f"{base}-stamp{k}.png")
-        # White shapes, and the same shapes as the alpha channel: outside them the model is left alone.
-        cv2.imwrite(out, cv2.merge([m, m, m, m]))
+        out = stamp_png(m, os.path.join(folder, f"{base}-stamp.png"))
         self._add_relief_file(v, out)
         self.current_relief.blur = 0.5
         self.statusBar().showMessage("Stamp added: place it, then Apply. Height raises the shapes; to engrave "
                                      "them set Height 0 and Offset to minus the depth (e.g. −0.3); Invert plus "
                                      "'Cut through below' 0.5 cuts them right through (openwork).", 15000)
+
+    def add_lettering(self):
+        """A line of text as a depth map: raised, engraved or cut through, straight on or round a band."""
+        v = self.current
+        if v is None:
+            return
+        if v.kind not in ("front", "side", "top"):
+            QMessageBox.information(self, "Lettering", "Lettering goes on a front, side or top view.")
+            return
+        from .output_ui import LetteringDialog
+        dlg = LetteringDialog(self, v)
+        if dlg.exec() != QDialog.Accepted or not dlg.text.text().strip():
+            return
+        try:
+            mask, cap = dlg.mask()
+            r = self.place_lettering(v, dlg, mask, cap)
+        except Exception as ex:
+            QMessageBox.warning(self, "Lettering", str(ex))
+            return
+        v.reliefs.append(r)
+        self._refresh_reliefs(len(v.reliefs) - 1)
+        self._mark_dirty()
+        self.statusBar().showMessage("Lettering placed in the middle of the drawing and applied. 'Move again' lets you "
+                                     "drag it somewhere else.", 12000)
+
+    def place_lettering(self, v: View, dlg, mask, cap) -> Relief:
+        from .geometry import geometry_views, prepare
+        from .relief import stamp_png
+        folder = os.path.dirname(os.path.abspath(self.project.path)) if self.project.path else os.path.dirname(v.image_path)
+        png = stamp_png(mask, os.path.join(folder, "lettering.png"))
+        try:
+            pv = next(p for p in prepare(self.project, geometry_views(self.project, self.project.step_of(v))) if p.view is v)
+            mm = pv.umap.mean_scale()
+        except Exception:
+            mm = self._approx_mm_per_px(v)
+        gray = cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE)
+        at = (gray.shape[1] / 2, gray.shape[0] / 2)
+        try:
+            from .geometry import view_mask
+            ys, xs = np.nonzero(view_mask(v, gray, self.project)[0])
+            at = ((xs.min() + xs.max()) / 2, (ys.min() + ys.max()) / 2)
+        except Exception:
+            pass
+        return dlg.relief(png, cap, mm, at)
 
     def add_relief(self):
         v = self.current
@@ -2686,7 +2757,7 @@ class MainWindow(QMainWindow):
         icons = {}
         for i, st in enumerate(self.project.steps):
             status = self._step_status.get(st.id, "")
-            it = QTreeWidgetItem([f"{i + 1}. {st.name}  [{st.op}]{'' if st.enabled else '  (off)'}  {status}"])
+            it = QTreeWidgetItem([f"{i + 1}. {st.name}  [{st.stone.setting + ' stone' if st.stone else st.op}]{'' if st.enabled else '  (off)'}  {status}"])
             f = it.font(0)
             f.setBold(True)
             it.setFont(0, f)
@@ -2771,6 +2842,9 @@ class MainWindow(QMainWindow):
             self.s_join.setValue(st.round_join)
             self.s_hollow.setValue(st.hollow)
             self.s_open.setCurrentText(st.hollow_open)
+            self.s_stone.setVisible(st.stone is not None)
+            for wd in (self.s_op, self.s_round, self.s_join, self.s_hollow, self.s_open):
+                wd.setEnabled(st.stone is None)
             self._sync_step_ui()
             for wd in step_w:
                 wd.blockSignals(False)
@@ -2805,6 +2879,30 @@ class MainWindow(QMainWindow):
         self._mark_dirty()
         self._refresh_tree()
         return st
+
+    def add_stone(self):
+        from .output_ui import StoneDialog
+        st = Step(f"Stone {1 + sum(x.stone is not None for x in self.project.steps)}")
+        dlg = StoneDialog(self, st)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        dlg.apply(st)
+        self.project.steps.append(st)
+        self._cur_step, self._cur_view = st.id, None
+        self._mark_dirty()
+        self._refresh_tree()
+        self.statusBar().showMessage("Stone added as a step. Build to see it; Turn, Move and Repeat place it.", 10000)
+
+    def edit_stone(self):
+        from .output_ui import StoneDialog
+        st = self.current_step
+        if st.stone is None:
+            return
+        dlg = StoneDialog(self, st)
+        if dlg.exec() == QDialog.Accepted:
+            dlg.apply(st)
+            self._mark_dirty()
+            self._refresh_tree()
 
     def add_images_new_step(self):
         if self.add_step() is not None:
@@ -2856,7 +2954,7 @@ class MainWindow(QMainWindow):
         it = self.tree.currentItem()
         if it is not None and it.data(0, Qt.UserRole)[0] == "step":
             i = self.project.steps.index(st)
-            it.setText(0, f"{i + 1}. {st.name}  [{st.op}]{'' if st.enabled else '  (off)'}")
+            it.setText(0, f"{i + 1}. {st.name}  [{st.stone.setting + ' stone' if st.stone else st.op}]{'' if st.enabled else '  (off)'}")
 
     def _sync_step_ui(self):
         r = self.s_repeat.currentText()
@@ -2866,7 +2964,7 @@ class MainWindow(QMainWindow):
         self.s_align.setEnabled(r == "along path")
         self.s_alt.setEnabled(r == "along path")
         self.s_spacing.setEnabled(r.startswith("row"))
-        self.s_open.setEnabled(self.s_hollow.value() > 0)
+        self.s_open.setEnabled(self.s_hollow.value() > 0 and self.current_step.stone is None)
 
     def clear_cache(self):
         from .geometry import clear_cache
@@ -2918,6 +3016,7 @@ class MainWindow(QMainWindow):
         self.dirty = False
         self.shape = None
         self.relief_mesh = None
+        self.stones, self._steps_built = [], []
         self._pmesh = None
         self.canvas.project = self.project
         self._step_status.clear()
@@ -3403,7 +3502,7 @@ class MainWindow(QMainWindow):
     def _on_build_progress(self, text: str):
         self.statusBar().showMessage(f"Building… {text}")
 
-    def _on_built(self, shape, issues, steps, relief_mesh=None):
+    def _on_built(self, shape, issues, steps, relief_mesh=None, stones=()):
         QApplication.restoreOverrideCursor()
         self._thread.quit()
         self._thread.wait()
@@ -3423,6 +3522,8 @@ class MainWindow(QMainWindow):
         from .geometry import bbox, mesh, preview_tolerance, volume
         self.shape = shape
         self.relief_mesh = relief_mesh
+        self.stones = list(stones)
+        self._steps_built = steps
         if relief_mesh is not None:
             from .relief import mesh_volume
             verts, faces = relief_mesh
@@ -3439,9 +3540,12 @@ class MainWindow(QMainWindow):
             text += f"  ·  {len(steps)} step(s), {reused} reused unchanged"
         if relief_mesh is None:
             verts, faces = mesh(shape, *preview_tolerance(shape))
-        self.preview.show_mesh(verts, faces, text, vol)
+        if self.stones:
+            from .stones import summary
+            text += f"\nStones: {summary(self.stones)}"
+        self.preview.show_mesh(verts, faces, text, vol, self.stones)
         self.tabs.setCurrentWidget(self.preview)
-        self.statusBar().showMessage(text)
+        self.statusBar().showMessage(text.replace("\n", "  ·  "))
 
     def _need_model(self, what: str) -> bool:
         if self.shape is None:
@@ -3453,7 +3557,9 @@ class MainWindow(QMainWindow):
         """The clean print mesh of the current build (made once per build)."""
         if self._pmesh is None:
             from .printprep import print_mesh
-            self._pmesh = print_mesh(self.shape, self.relief_mesh, self.project.settings.stl_tolerance)
+            from .geometry import mesh_tolerance
+            self._pmesh = print_mesh(self.shape, self.relief_mesh,
+                                     mesh_tolerance(self.shape, self.project.settings.stl_tolerance))
         return self._pmesh
 
     def _part_name(self) -> str:
@@ -3488,6 +3594,104 @@ class MainWindow(QMainWindow):
         finally:
             QApplication.restoreOverrideCursor()
 
+    def _save_as(self, title: str, ext: str, filters: str) -> str:
+        base = os.path.splitext(self.project.path or "part")[0].replace(".sketchcad", "")
+        p, chosen = QFileDialog.getSaveFileName(self, title, f"{base}{ext}", filters)
+        exts = [f.split("*")[1].split(")")[0].split()[0] for f in filters.split(";;")]
+        if p and not p.lower().endswith(tuple(exts)):
+            p += exts[max(0, filters.split(";;").index(chosen) if chosen in filters.split(";;") else 0)]
+        return p
+
+    def _busy(self, what: str, fn):
+        """Run fn with a wait cursor; its result, or None after showing what went wrong."""
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        self.statusBar().showMessage(f"{what}…")
+        QApplication.processEvents()
+        try:
+            return fn()
+        except Exception as ex:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, what, f"{what} failed: {ex}")
+            QApplication.setOverrideCursor(Qt.WaitCursor)
+            return None
+        finally:
+            QApplication.restoreOverrideCursor()
+
+    def match_check(self):
+        if not self._need_model("Compare model with drawings"):
+            return
+        from .matchcheck import match_views
+        from .output_ui import MatchDialog
+        ms = self._busy("Comparing with the drawings", lambda: match_views(self.project, self._steps_built))
+        if ms is None:
+            return
+        if not ms:
+            QMessageBox.information(self, "Compare model with drawings", "There is no front, side or top drawing to compare with.")
+            return
+        off = sum(not m.ok for m in ms)
+        self.statusBar().showMessage(f"{len(ms)} drawing(s) compared, {off} differ." if off else
+                                     f"All {len(ms)} drawing(s) match the model.", 15000)
+        MatchDialog(self, ms).exec()
+
+    def _metal_notes(self) -> list[str]:
+        from .geometry import volume
+        from .lighting import weight_grams
+        from .relief import mesh_volume
+        vol = mesh_volume(*self.relief_mesh) if self.relief_mesh is not None else volume(self.shape)
+        metal = self.preview.lighting.metal
+        out = [f"{metal}, about {weight_grams(vol, metal):.2f} g"]
+        if self.stones:
+            from .stones import summary
+            out.append(f"Stones: {summary(self.stones)}")
+        return out
+
+    def export_sheet(self):
+        if not self._need_model("Drawing sheet"):
+            return
+        from .sheet import PAPERS, export_sheet
+        paper, ok = QInputDialog.getItem(self, "Drawing sheet", "Paper", list(PAPERS), 0, False)
+        if not ok:
+            return
+        p = self._save_as("Drawing sheet", ".pdf", "PDF to scale (*.pdf);;SVG to scale (*.svg);;DXF, 1:1 (*.dxf)")
+        if not p:
+            return
+        notes = self._metal_notes() + (["Depth maps are not drawn"] if self.relief_mesh is not None else [])
+        k = self._busy("Drawing sheet", lambda: export_sheet(self.shape, p, self._part_name(), paper, notes))
+        if k is not None:
+            self.statusBar().showMessage(f"Saved {p} at scale {f'{k:g}:1' if k >= 1 else f'1:{1 / k:g}'}", 15000)
+
+    def share_view(self):
+        if not self._need_model("Share 3D view"):
+            return
+        from .share import FORMATS, export_view
+        p = self._save_as("Share 3D view", ".html", ";;".join(FORMATS.values()))
+        if not p:
+            return
+        from .geometry import mesh, preview_tolerance
+
+        def go():
+            v, f = self.relief_mesh if self.relief_mesh is not None else mesh(self.shape, *preview_tolerance(self.shape))
+            size = " × ".join(f"{x:.1f}" for x in np.ptp(v, axis=0))
+            export_view(p, v, f, self.stones, self._part_name(), f"{size} mm", self.preview.lighting.metal)
+            return True
+        if self._busy("Share 3D view", go):
+            self.statusBar().showMessage(f"Saved {p} ({os.path.getsize(p) / 1e6:.1f} MB)", 15000)
+
+    def export_step_relief(self):
+        if not self._need_model("Export STEP"):
+            return
+        if self.relief_mesh is None:
+            QMessageBox.information(self, "Export STEP with depth maps", "This model has no depth maps. Use Export STEP: "
+                                    "it keeps the smooth surfaces.")
+            return
+        p = self._save_as("Export STEP with depth maps", ".step", "STEP solid (*.step)")
+        if not p:
+            return
+        from .relief import write_step_mesh
+        out = self._busy("Writing STEP", lambda: write_step_mesh(p, *self.relief_mesh))
+        if out:
+            self.statusBar().showMessage(f"Exported {p}: {out[0]:,} flat facets, within {out[1]:.3f} mm of the model.", 15000)
+
     def _write_print_file(self, path: str):
         from .printprep import export_print
         return export_print(self.shape, self.relief_mesh, path, self.project.print,
@@ -3497,6 +3701,8 @@ class MainWindow(QMainWindow):
     def _print_summary(pe) -> str:
         t = (f"{pe.size[0]:.2f} × {pe.size[1]:.2f} × {pe.size[2]:.2f} mm on the plate, {pe.orient}, "
              f"{pe.triangles:,} triangles")
+        if pe.pieces > 1:
+            t += f", cut into {pe.pieces} objects to fit the printer (pegs included)"
         if pe.scale != 1:
             t += f", scaled up {100 * (pe.scale - 1):.2f} % for shrinkage"
         return t

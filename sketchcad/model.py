@@ -213,6 +213,28 @@ class View:
         return VIEW_FRAMES.get(key)
 
 
+STONE_CUTS = ("round", "oval", "princess", "emerald", "cushion", "pear", "marquise", "cabochon")
+STONE_SETTINGS = ("prong", "bezel", "flush", "beads")
+
+
+@dataclass
+class Stone:
+    """A gemstone and its setting, made from sizes instead of drawings (see stones.py). The stone
+    faces +Z above the step's origin; the step's turn, move and repeat place it (and its copies)."""
+    cut: str = "round"          # see STONE_CUTS
+    length: float = 5.0         # mm along X (round: the diameter)
+    width: float = 5.0          # mm along Y (ignored for round and princess)
+    gem: str = "diamond"        # see stones.GEMS: colour and carat weight
+    setting: str = "prong"      # see STONE_SETTINGS
+    prongs: int = 4
+    wire: float = 0.0           # prong / bead thickness, mm (0 = from the stone's size)
+    wall: float = 0.0           # bezel wall, mm (0 = from the stone's size)
+    sit: bool = True            # find the model's surface under the stone and stand on it
+    lift: Optional[float] = None  # mm from that surface up to the girdle (None = what the setting needs)
+    clearance: float = 0.03     # mm of play round the stone
+    hole: float = 0.0           # mm: drill through behind the stone (light, cleaning, less metal)
+
+
 @dataclass
 class Step:
     """One step of the build. Its views make a body, which is added to, cut from or intersected
@@ -241,6 +263,8 @@ class Step:
     round_join: float = 0.0
     hollow: float = 0.0
     hollow_open: str = "top"
+    # A stone in its setting instead of drawings: its seat is cut and its setting added.
+    stone: Optional[Stone] = None
 
 
 @dataclass
@@ -265,6 +289,13 @@ class PrintSettings:
     min_wall: float = 0.6               # mm: the print check flags anything thinner
     format: str = "3mf"                 # file handed to the slicer: "3mf" or "stl"
     on_plate: bool = True               # move the part onto the build plate (lowest point z = 0)
+    # Printer's build volume, mm (x, y, z); 0 = don't care. A bigger part is cut into pieces that
+    # fit, with holes for `peg` mm alignment pegs across each cut (0 = plain cuts).
+    bed: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    peg: float = 5.0
+    # Casting sprue: a rod this thick (mm, 0 = none) and long, under the lowest point as printed.
+    sprue: float = 0.0
+    sprue_length: float = 10.0
 
 
 @dataclass
@@ -347,6 +378,10 @@ class Project:
         settings = Settings(**{k: v for k, v in data.get("settings", {}).items() if k in sknown})
         tknown = set(Step.__dataclass_fields__)
         steps = [Step(**{k: v for k, v in sd.items() if k in tknown}) for sd in data.get("steps", [])] or [Step()]
+        gknown = set(Stone.__dataclass_fields__)
+        for st in steps:
+            if isinstance(st.stone, dict):
+                st.stone = Stone(**{k: v for k, v in st.stone.items() if k in gknown})
         pknown = set(PrintSettings.__dataclass_fields__)
         pset = PrintSettings(**{k: v for k, v in data.get("print", {}).items() if k in pknown})
         return cls(views=views, units=data.get("units", "mm"), settings=settings, steps=steps, print=pset,

@@ -98,6 +98,7 @@ class BuildResult:
     # With depth maps applied: the final model as a triangle mesh (verts Nx3, faces Mx3).
     # `shape` is then the smooth B-rep without the relief (used for STEP).
     relief_mesh: tuple | None = None
+    stones: list = field(default_factory=list)      # stones.StonePiece: shown, never part of the metal
 
 
 def _orient_px(view: View, pts: np.ndarray, shape) -> np.ndarray:
@@ -1175,7 +1176,7 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
         ids = [s.id for s in project.steps]
         if upto in ids:
             steps = [s for s in steps if ids.index(s.id) <= ids.index(upto)]
-    steps = [s for s in steps if geometry_views(project, s)]
+    steps = [s for s in steps if s.stone or geometry_views(project, s)]
     if not steps:
         raise BuildError("No step has views for the model. Label at least a front, side or top view.")
 
@@ -1185,9 +1186,29 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
     final_plans = []    # depth maps applied once to the finished model
     man = None          # mesh model, once a per-step depth map has been applied
     tol = project.settings.stl_tolerance
+    stones: list = []
     for i, st in enumerate(steps):
         if progress:
             progress(f"Step {i + 1}/{len(steps)}: {st.name}")
+        if st.stone:
+            from .stones import apply_stone, summary
+            try:
+                model, cutters, metal, new = apply_stone(model, st.stone, step_transforms(project, st, all_warnings),
+                                                         st.name, all_warnings)
+            except ValueError as ex:
+                raise BuildError(f"Step '{st.name}': {ex}") from ex
+            if model is None:
+                raise BuildError(f"Step '{st.name}': a {st.stone.setting} setting needs a model to be cut into. "
+                                 "Move this step below the one that makes the body.")
+            if man is not None:
+                from .relief import shape_to_manifold
+                for c in cutters:
+                    man = man - shape_to_manifold(c, tol)
+                for m in metal:
+                    man = man + shape_to_manifold(m, tol)
+            stones += new
+            results.append(StepResult(st.id, f"{st.name}: {summary(new)}", None, []))
+            continue
         key = step_key(project, st)
         hit = _cache_get(project, key)
         preps = None
@@ -1294,25 +1315,39 @@ def build_report(project: Project, upto: str | None = None, progress=None) -> Bu
     if man is not None:
         from .relief import from_manifold
         relief_mesh = from_manifold(man)
-    return BuildResult(shape, all_warnings, results, relief_mesh)
+    return BuildResult(shape, all_warnings, results, relief_mesh, stones)
 
 
 def build(project: Project) -> cq.Shape:
     return build_report(project).shape
 
 
+def mesh_tolerance(shape: cq.Shape, tolerance: float) -> float:
+    """The chord tolerance to cut the model into triangles with. The setting is kept up to about
+    200 mm; beyond that it grows with the model (1/20,000 of its size), or a chair at 0.01 mm would
+    need tens of millions of triangles that no printer can tell apart."""
+    x, y, z = bbox(shape)
+    return max(tolerance, 5e-5 * math.sqrt(x * x + y * y + z * z))
+
+
 def export(shape: cq.Shape, path: str, tolerance: float = 0.01, relief_mesh=None,
-           angular: float = 0.1, print_settings=None, name: str = "SketchCAD part"):
-    """STEP: the B-rep as modelled (depth-map relief can't be expressed there). STL and 3MF:
+           angular: float = 0.1, print_settings=None, name: str = "SketchCAD part",
+           step_relief: bool = False):
+    """STEP: the B-rep as modelled, smooth but without depth maps; or with step_relief, the model
+    with its depth maps as flat facets (returns (facets, deviation mm)). STL and 3MF:
     print-ready (one clean closed mesh, the relief included, turned, scaled for shrinkage and
     put on the build plate as print_settings say). Returns the PrintExport for STL/3MF."""
     lower = path.lower()
     if lower.endswith((".step", ".stp")):
+        if step_relief and relief_mesh is not None:
+            from .relief import write_step_mesh
+            return write_step_mesh(path, *relief_mesh)
         cq.exporters.export(cq.Workplane().add(shape), path, exportType="STEP")
         return None
     if lower.endswith((".stl", ".3mf")):
         from .model import PrintSettings
         from .printprep import export_print, print_mesh
+        tolerance = mesh_tolerance(shape, tolerance)
         pm = print_mesh(shape, relief_mesh, tolerance, angular)
         return export_print(shape, relief_mesh, path, print_settings or PrintSettings(), tolerance, name, pm=pm)
     raise ValueError("Export as .stl, .3mf or .step")
