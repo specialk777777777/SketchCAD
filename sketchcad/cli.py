@@ -4,6 +4,7 @@
     python -m sketchcad PROJECT.json         # open a project in the GUI
     python -m sketchcad build PROJECT.json -o out.3mf [-o out.stl] [-o out.step] [--check] [--match] [--step-relief]
     -o also takes sheet.pdf / .svg / .dxf (drawing sheet) and view.html / .glb / .usdz (shared 3D view)
+    python -m sketchcad cast PHOTO [PHOTO PHOTO] -o out.stl [--height 25] [--width ..] [--depth ..]
 """
 from __future__ import annotations
 
@@ -14,8 +15,53 @@ import sys
 import numpy as np
 
 
+def cast(argv) -> int:
+    """Photos of drawings (or one sheet, or a saved project) straight to a castable solid."""
+    ap = argparse.ArgumentParser(prog="sketchcad cast")
+    ap.add_argument("input", nargs="+", help="two or three photos, one sheet with all drawings, or a project")
+    ap.add_argument("-o", "--out", action="append", required=True, help=".stl or .3mf (repeatable)")
+    for name, axis in (("width", "x"), ("depth", "y"), ("height", "z")):
+        ap.add_argument("--" + name, dest=axis, type=float, help="overall size in mm")
+    ap.add_argument("--min-wall", type=float, help="thicken anything thinner than this (mm, 0 = leave as drawn)")
+    ap.add_argument("--detail", type=int, help="samples across the longest side (default 200)")
+    a = ap.parse_args(argv)
+    from . import pipeline
+    from .model import Project
+    try:
+        if a.input[0].lower().endswith(".json"):
+            proj = Project.load(a.input[0])
+        else:
+            views, why = pipeline.views_from_photos(a.input)
+            proj = Project(views)
+            if views:
+                proj.base = views[0].id
+            print(f"drawings: {', '.join(v.kind for v in views)} (told apart by {why})")
+        ps = proj.parts
+        ps.size = {**ps.size, **{k: getattr(a, k) for k in "xyz" if getattr(a, k)}}
+        if a.min_wall is not None:
+            ps.min_wall, ps.thicken = (a.min_wall or ps.min_wall), a.min_wall > 0
+        r = pipeline.read_views(proj)
+        b = pipeline.build(proj, r, detail=a.detail)
+    except ValueError as e:
+        print("error:", e, file=sys.stderr)
+        return 2
+    for p in r.parts:
+        print(f"  {p.name}: {b.model.methods.get(p.name, '')}")
+    for n in r.notes + r.questions:
+        print("note:", n, file=sys.stderr)
+    for level, n in b.cast.notes:
+        print("warning:" if level == "warning" else "note:", n, file=sys.stderr)
+    print("size: {:.2f} x {:.2f} x {:.2f} mm, volume {:.1f} mm^3".format(*b.cast.size, b.cast.volume))
+    for o in a.out:
+        pipeline.export(b, o, proj.print)
+        print("wrote", o)
+    return 0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "cast":
+        return cast(argv[1:])
     if argv and argv[0] == "build":
         ap = argparse.ArgumentParser(prog="sketchcad build")
         ap.add_argument("project")

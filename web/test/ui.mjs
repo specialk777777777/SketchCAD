@@ -3,6 +3,7 @@
 import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { serve } from "./serve.mjs";
 const pw = createRequire(import.meta.url)("playwright");
 
@@ -182,13 +183,41 @@ async function run(device, tag) {
   await page.waitForSelector("body[data-ready]", { timeout: 180000 });
   check((await page.locator("#left .view").count()) === 4, "the project comes back after a reload");
 
+  // One sheet with all the drawings on it, to a castable solid in one go
+  await page.click("#menu");
+  await page.click("#dlg >> text=New project");
+  await page.click("#dlg >> text=Go ahead");
+  const [sheets] = await Promise.all([page.waitForEvent("filechooser"), page.click("#empty >> text=Drawings to model")]);
+  await sheets.setFiles(path.join(path.dirname(fileURLToPath(import.meta.url)), "sheet.png"));
+  const t2 = Date.now();
+  await page.waitForFunction(() => /cast/.test(document.querySelector("#modelinfo summary")?.textContent), null, { timeout: 180000 });
+  await idle();
+  console.log(`   drawings to model in ${((Date.now() - t2) / 1000).toFixed(1)} s: ${await page.textContent("#modelinfo")}`);
+  if (phone && !(await page.isVisible("#right"))) await page.click("footer >> text=Settings");
+  check((await page.locator("#right figure").count()) === 3 && (await page.locator("#right .dot").count()) === 2, "a photographed sheet is read as three drawings of two parts");
+  await page.locator('#right [data-group^="Overall size"] label', { hasText: "Height" }).locator("input").fill("24");
+  await page.keyboard.press("Tab");
+  await page.waitForFunction(() => /24\.0\d mm/.test(document.querySelector("#modelinfo .size")?.textContent), null, { timeout: 120000 });
+  await idle();
+  await page.waitForTimeout(300);
+  await shot("cast");
+  check(true, "typed height is met: " + (await page.textContent("#modelinfo .size")));
+  await page.locator("#right figure img").first().click();
+  await page.waitForSelector("#dlg[open] h3");
+  check(/This is|isn't used/.test(await page.textContent("#dlg h3")), "a tapped area says what it is: " + (await page.textContent("#dlg h3")));
+  await page.click("#dlg >> text=Cancel");
+  const castable = await grab(() => page.click('#right >> text="STL"'));
+  await idle();
+  check(castable.data.length > 1e5, `castable STL, ${castable.data.length} bytes`);
+  if (phone && (await page.isVisible("#right"))) await page.click("footer >> text=Settings");
+
   // An ordinary photo as a new project's first drawing
   await page.click("#menu");
   await page.click("#dlg >> text=New project");
   await page.click("#dlg >> text=Go ahead");
   await page.waitForSelector("#empty button");
   const png = path.join(dist, "icon-512.png");
-  const [fc] = await Promise.all([page.waitForEvent("filechooser"), page.click("#empty >> text=Add drawings")]);
+  const [fc] = await Promise.all([page.waitForEvent("filechooser"), page.click("#empty button >> text=Add drawings")]);
   await fc.setFiles(png);
   await page.waitForSelector("#bar p", { timeout: 60000 });
   check(/Set origin/.test(await page.textContent("#bar")), "a new drawing asks for its origin");

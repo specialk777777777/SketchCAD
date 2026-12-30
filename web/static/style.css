@@ -116,3 +116,6 @@ dialog .list button { display: block; width: 100%; text-align: left; margin-bott
 .compare { max-height: 62dvh; overflow: auto; -webkit-overflow-scrolling: touch; } .compare img { width: 100%; background: #fff; }
 a.ar { display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 0 12px; margin: 8px 0; color: var(--bone-hi); text-decoration: none; border: 1px solid var(--cockpit); border-radius: 3px; }
 a.ar img { width: 32px; height: 32px; }
+figure { margin: 6px 0; position: relative; } figure img { width: 100%; display: block; border: 1px solid var(--rule); cursor: pointer; }
+figcaption { position: absolute; left: 6px; top: 6px; padding: 2px 8px; background: rgba(11,21,22,.85); font-size: 13px; text-transform: capitalize; }
+.dot { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 8px; } .issue.good { border-color: var(--go); }

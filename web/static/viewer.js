@@ -118,7 +118,10 @@ export class Viewer {
     grid.position.z = z;
     this.guides.clear();
     this.guides.add(grid, new THREE.AxesHelper(r * 0.4));
-    if (first) this.look("3/4"); else this.draw();
+    // a model of quite another size gets a fresh view; small changes keep the camera where it is
+    const grew = this.radius ? r / this.radius : 0;
+    this.radius = r;
+    if (first || grew < 0.8 || grew > 1.25) this.look("3/4"); else this.draw();
   }
 
   clear() {

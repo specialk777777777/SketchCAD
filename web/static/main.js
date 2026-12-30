@@ -351,8 +351,10 @@ async function render() {
   draw.set(v, v && images.get(v.image_path), v ? st.views.filter((c) => c.parent === v.id) : []);
   draw.relief = v?.reliefs.find((r) => r.id === curRelief);
   $("empty").replaceChildren(...(v ? [] : [
-    el("p", { textContent: "Add photos or scans of your drawings: front, side and top views, plus any sections. Mark the sizes on them, then build." }),
-    btn("Add drawings", () => addDrawings(), "primary"), btn("Try the ring example", openExample)]));
+    el("p", { textContent: "Quickest: photograph a front, side and top drawing (or one sheet with all of them) and get a castable model in one go." }),
+    btn("Drawings to model", startCast, "primary"),
+    el("p", { textContent: "Or build it step by step: add drawings and sections, mark the sizes on them, then press Build." }),
+    btn("Add drawings", () => addDrawings()), btn("Try the ring example", openExample)]));
   renderLeft(); renderRight(); renderTools(); renderBar();
 }
 
@@ -385,6 +387,7 @@ function renderLeft() {
     })),
     el("div", { className: "row" }, btn("▲", async () => take(await ask("move_step", [curStep, -1]))), btn("▼", async () => take(await ask("move_step", [curStep, 1]))),
       btn("Delete step", removeStep)),
+    ...(st.canCast ? [btn("Drawings to model", startCast, "wide")] : []),
     btn("Build to this step", () => build(curStep), "quiet"));
 }
 async function removeStep() {
@@ -393,8 +396,9 @@ async function removeStep() {
   await take(await ask("remove_step", [s.id]));
 }
 
-const openGroups = new Set(JSON.parse(localStorage.groups || '["Drawing","Dimensions","Scale and line up","Step","Depth map","Export"]'));
+const openGroups = new Set(JSON.parse(localStorage.groups || '["Drawing","Dimensions","Scale and line up","Step","Depth map","Export","Drawings and parts","Overall size (mm)","Casting"]'));
 function group(title, ...kids) {
+  kids = kids.filter(Boolean);
   const d = el("details", { className: "group", open: openGroups.has(title) }, el("summary", { textContent: title }), el("div", {}, ...kids));
   d.dataset.group = title;
   d.ontoggle = () => { d.open ? openGroups.add(title) : openGroups.delete(title); localStorage.groups = JSON.stringify([...openGroups]); };
@@ -578,14 +582,16 @@ function modelPanel() {
   const pickOne = (t, opts, now, cb) => { const s = el("select", { onchange: () => cb(s.value) }, ...opts.map(([k, n]) => new Option(n, k, false, k === now))); return el("label", { className: "f" }, el("span", { textContent: t }), s); };
   const slide = (t, k, min, max) => { const i = el("input", { type: "range", min, max, step: (max - min) / 100, value: light[k], oninput: () => setLight({ [k]: +i.value }) }); return el("label", { className: "f" }, el("span", { textContent: t }), i); };
   const same = (o) => Object.keys(o).map((k) => [k, k]);
+  const step3d = !castMode;                  // the drawings-to-model route makes a mesh, not a CAD solid
   return [
+    ...(castMode ? castPanel() : []),
     group("Export",
-      el("div", { className: "row" }, ...["3mf", "stl", "step"].map((f) => el("button", { textContent: f.toUpperCase(), disabled: !st.hasModel || busy, onclick: () => (f === "step" ? exportStep() : exportAs(f)) }))),
+      el("div", { className: "row" }, ...["3mf", "stl", ...(step3d ? ["step"] : [])].map((f) => el("button", { textContent: f.toUpperCase(), disabled: !st.hasModel || busy, onclick: () => (f === "step" ? exportStep() : exportAs(f)) }))),
       el("button", { textContent: thinOn ? "Hide thin walls" : "Check wall thickness", disabled: !st.hasModel || busy, onclick: checkWalls }),
-      el("button", { textContent: "Compare with the drawings", disabled: !st.hasModel || busy, onclick: compare }),
-      el("button", { textContent: "Drawing sheet with sizes…", disabled: !st.hasModel || busy, onclick: sheet }),
+      step3d && el("button", { textContent: "Compare with the drawings", disabled: !st.hasModel || busy, onclick: compare }),
+      step3d && el("button", { textContent: "Drawing sheet with sizes…", disabled: !st.hasModel || busy, onclick: sheet }),
       el("button", { textContent: "Share the 3D view…", disabled: !st.hasModel || busy, onclick: share3d }),
-      el("p", { className: "note", textContent: "3MF and STL are for printing, STEP is for other CAD programs." })),
+      el("p", { className: "note", textContent: "3MF and STL are for printing and casting" + (step3d ? ", STEP is for other CAD programs." : ".") })),
     ...fields(schema.print, st.print, (f) => change("print", "", f)),
     group("Metal and light",
       pickOne("Metal", same(schema.metals), light.metal, (m) => { setLight({ metal: m }); showInfo(); }),
@@ -635,10 +641,12 @@ function renderBar() {
 
 // ------------------------------------------------------------------ building and files
 let info = null;
+let castMode = false, castRead = null, castTimer;   // the "Drawings to model" route
 function working(on) { busy = on; draw.busy = on; $("build").textContent = on ? "Working…" : "Build"; render(); }
 
 async function build(upto = "") {
   if (busy) return;
+  castMode = false;
   await autosave();                          // if the tab runs out of memory, nothing is lost
   working(true);
   tab("model");
@@ -653,10 +661,97 @@ async function build(upto = "") {
     showInfo();
   } finally { working(false); }
 }
+// Two or three photos, or one sheet with all the drawings, to a castable solid in one go
+async function startCast() {
+  if (busy) return;
+  if (!st.canCast) {
+    const files = (await pick("image/*", true)).slice(0, 3);
+    if (!files.length) return;
+    working(true);
+    try {
+      const paths = [];
+      for (const f of files) {
+        say(`Reading ${f.name}…`);
+        const p = await photo(f);
+        paths.push(await ask("stage", { name: p.name }, p.bytes));
+      }
+      const r = await ask("photo_set", [paths, curStep]);
+      await take(r.state);
+      say(r.text);
+    } catch (e) { say(e.message, true); return; } finally { working(false); }
+  }
+  await runCast();
+}
+async function runCast() {
+  if (busy) { castTimer = setTimeout(runCast, 400); return; }
+  await autosave();
+  castMode = true;
+  working(true);
+  tab("model");
+  say("Finding the parts in the drawings…");
+  try {
+    castRead = await ask("cast_read");
+    renderRight();
+    info = await ask("castBuild");
+    thinOn = false;
+    st.hasModel = true;
+    ensureViewer().show(info.positions, info.normals, null);
+    say(info.cast.some(([k]) => k !== "ok") ? "Done. Read the notes before casting." : "Done. No casting problems found.");
+    showInfo();
+  } catch (e) {
+    st.hasModel = false; info = null; showInfo();
+    viewer?.clear(); viewer?.draw();
+  } finally { working(false); }
+}
+async function castChange(fields) {
+  await change("parts", "", fields);
+  clearTimeout(castTimer);
+  castTimer = setTimeout(runCast, 500);
+}
+async function castTap(v, e) {
+  if (busy) return;
+  const b = e.currentTarget.getBoundingClientRect();
+  const x = v.x + ((e.clientX - b.left) / b.width) * v.w, y = v.y + ((e.clientY - b.top) / b.height) * v.h;
+  const a = await ask("cast_area", [v.kind, x, y]);
+  if (!a) return say("Tap inside one of the coloured areas.");
+  const what = await choose(a.text, [["It's solid", "solid"], ["It's a hole right through", "hole"], ["It's a recess…", "recess"], ["Decide automatically", "auto"]]);
+  if (!what) return;
+  const depth = what === "recess" ? await askLength("Recess", "How deep", a.depth) : 0;
+  if (what === "recess" && !depth) return;
+  await take(await ask("cast_mark", [v.kind, x, y, what, depth]));
+  await runCast();
+}
+function castPanel() {
+  const ps = st.parts, row = (t, i) => el("label", { className: "f" }, el("span", {}, ...[].concat(t)), i);
+  return [
+    group("Drawings and parts",
+      el("p", { className: "note", textContent: "The same colour is the same part. Tap an area to correct what it is." }),
+      ...(castRead?.views || []).map((v) => el("figure", {}, el("img", { src: "data:image/jpeg;base64," + v.jpg, alt: `${v.kind} drawing`, onclick: (e) => castTap(v, e) }), el("figcaption", { textContent: v.kind }))),
+      ...(castRead?.parts || []).map((p) => {
+        const s = el("select", { onchange: () => { const all = { ...ps.shapes }; s.value === "auto" ? delete all[p.name] : (all[p.name] = s.value); castChange({ shapes: all }); } },
+          ...schema.shapes.map(([k, t]) => new Option(t, k, false, k === (ps.shapes[p.name] || "auto"))));
+        const dot = el("i", { className: "dot" });
+        dot.style.background = p.colour;
+        return row([dot, p.name], s);
+      })),
+    group("Overall size (mm)", ...schema.axes.map(([a, t]) => {
+      const i = el("input", { type: "number", inputMode: "decimal", step: "any", min: 0, placeholder: "as drawn", value: ps.size[a] || "" });
+      i.onchange = () => { const all = { ...ps.size }; +i.value > 0 ? (all[a] = +i.value) : delete all[a]; castChange({ size: all }); };
+      return row(t, i);
+    })),
+    ...fields(schema.parts, ps, castChange),
+    btn("Back to the step-by-step model", () => { castMode = false; build(); }, "quiet"),
+  ];
+}
 function showInfo() {
   if (!info) return $("modelinfo").replaceChildren();
   const list = info.issues.map((i) => el("div", { className: "issue " + i.level, textContent: (i.view ? i.view + ": " : "") + i.message }));
   const size = info.ok ? el("div", { className: "size", textContent: `${info.size.map((x) => x.toFixed(2)).join(" × ")} mm, ${info.weights[light.metal].toFixed(2)} g in ${light.metal}` }) : null;
+  if (info.cast) {
+    const notes = info.cast.map(([k, t]) => el("div", { className: "issue " + ({ ok: "good", ask: "" }[k] ?? k), textContent: t }));
+    const bad = info.cast.filter(([k]) => k !== "ok").length;
+    return $("modelinfo").replaceChildren(size, el("details", { className: "issues" }, el("summary", { textContent: bad ? `${bad} thing${bad > 1 ? "s" : ""} to check before casting` : "Ready to cast" }), ...notes));
+  }
   const gems = info.stones ? el("div", { className: "size", textContent: info.stones }) : null;
   $("modelinfo").replaceChildren(...[size, gems, list.length ? el("details", { className: "issues", open: !info.ok }, el("summary", { textContent: `${list.length} note${list.length > 1 ? "s" : ""} from the drawing check` }), ...list) : null].filter(Boolean));
 }
@@ -732,7 +827,7 @@ async function load(bytes, title) {
   const s = await ask("open", { name: "project" }, bytes);
   name = localStorage.name = title;
   images.clear(); thumbs.clear(); draw.reliefImages.clear();
-  info = null; viewer?.clear(); viewer?.draw(); showInfo();
+  info = null; castMode = false; castRead = null; viewer?.clear(); viewer?.draw(); showInfo();
   cur = curStep = curRelief = null; originQueue = [];
   await take(s);
   setTool("pan");
@@ -758,7 +853,7 @@ async function menu() {
   } else if (act === "example") { if (await sure("The example")) await openExample(); }
   else if (act === "new") {
     if (!(await sure("A new project"))) return;
-    images.clear(); thumbs.clear(); info = null; viewer?.clear(); showInfo();
+    images.clear(); thumbs.clear(); info = null; castMode = false; castRead = null; viewer?.clear(); showInfo();
     name = localStorage.name = "part"; cur = curStep = null; originQueue = [];
     await take(await ask("new"));
     tab("drawing");

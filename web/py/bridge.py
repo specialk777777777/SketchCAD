@@ -179,10 +179,30 @@ def schema() -> dict:
         settings=_with_new_fields(settings, Settings, ()),
         print=_with_new_fields(prn, PrintSettings, ("format",)),
         stone=_with_new_fields(stone, Stone, ()),
+        parts=_with_new_fields(_parts_fields(), M.PartsSettings, ("detail",)), shapes=_shapes(), axes=_axes(),
         papers=list(_papers()), sheets=[["Work it out", 0.0], *([k, r] for k, r in SHEET_RATIOS.items())],
         lettering=list(_lettering_styles()),
         metals={k: list(c) for k, (c, _d) in METALS.items()}, presets=PRESETS, backgrounds=BACKGROUNDS,
         lighting=Lighting().to_dict())
+
+
+def _parts_fields() -> list[dict]:
+    return [dict(title="Casting", fields=[
+        _f("min_wall", "Thinnest wall or wire (mm)", "number", min=0.1, max=20),
+        _f("thicken", "Thicken anything thinner", "bool"),
+        _f("blend", "Fillet where parts meet (mm, -1 = automatic)", "number", min=-1, max=20),
+    ])]
+
+
+def _shapes():
+    from sketchcad.fuse import SHAPES
+    from sketchcad.parts_look import SHAPE_TEXT
+    return [[k, SHAPE_TEXT[k]] for k in SHAPES]
+
+
+def _axes():
+    from sketchcad.parts_look import AXIS_TEXT
+    return list(AXIS_TEXT.items())
 
 
 def _papers():
@@ -215,6 +235,7 @@ class Session:
         self.project = project
         self.project.path = None        # nothing to keep on disk here: only the memory cache is used
         self.result = None
+        self.reading = self.cast = None     # the drawings-to-model route: what was read, what was made
         self.pmesh = None
         self.undo, self.redo = [], []
         self.last = self._snap()
@@ -265,10 +286,11 @@ def state() -> dict:
         vd["_frame"] = list(fr) if fr else None
         for r in vd["reliefs"]:
             r["_size"] = _image_size(r["image_path"])
+    d["canCast"] = can_cast()
     from sketchcad.stones import carats
     for sd, st in zip(d["steps"], S.project.steps):
         sd["_carats"] = round(carats(st.stone), 3) if st.stone else None
-    d.update(canUndo=bool(S.undo), canRedo=bool(S.redo), hasModel=S.result is not None)
+    d.update(canUndo=bool(S.undo), canRedo=bool(S.redo), hasModel=S.result is not None or S.cast is not None)
     return d
 
 
@@ -346,7 +368,8 @@ def patch(target: str, ident: str, fields: dict) -> dict:
     elif target == "relief":
         obj = _relief(ident)
     else:
-        obj = {"settings": S.project.settings, "print": S.project.print, "workspace": S.project.workspace}[target]
+        obj = {"settings": S.project.settings, "print": S.project.print, "workspace": S.project.workspace,
+               "parts": S.project.parts}[target]
         if target == "workspace" and fields.get("item_size", 0) > 0:
             from sketchcad.layout import accuracy_for
             S.project.settings.stl_tolerance = accuracy_for(fields["item_size"])
@@ -694,7 +717,7 @@ def build(progress, upto: str = "") -> dict:
     from sketchcad.advisor import Issue
     from sketchcad.geometry import BuildError, bbox, build_report, volume
     issues = check()
-    S.pmesh = None
+    S.pmesh = S.cast = None
     if any(i["level"] == "error" for i in issues):
         S.result = None
         return dict(ok=False, issues=issues)
@@ -732,7 +755,7 @@ def preview_mesh():
 def stones_mesh():
     """(positions, normals, colours) of the stones, three corners per triangle; None without any."""
     from sketchcad.meshutil import shaded
-    if not S.result.stones:
+    if S.cast is not None or not S.result.stones:
         return None
     out = [], [], []
     for s in S.result.stones:
@@ -749,6 +772,9 @@ def _tolerance() -> float:
 
 def _print_mesh():
     from sketchcad.printprep import print_mesh
+    if S.pmesh is None and S.cast is not None:
+        from sketchcad.printprep import PrintMesh
+        S.pmesh = PrintMesh(S.cast.model.verts, S.cast.model.faces, True, S.cast.cast.pieces)
     if S.pmesh is None:
         S.pmesh = print_mesh(S.result.shape, S.result.relief_mesh, _tolerance())
     return S.pmesh
@@ -769,6 +795,8 @@ def match_check() -> list[dict]:
 
 def _preview_arrays():
     from sketchcad.geometry import mesh, preview_tolerance
+    if S.cast is not None:
+        return S.cast.model.verts, S.cast.model.faces
     r = S.result
     return r.relief_mesh if r.relief_mesh is not None else mesh(r.shape, *preview_tolerance(r.shape))
 
@@ -778,13 +806,15 @@ def _metal_notes(metal: str) -> list[str]:
     from sketchcad.relief import mesh_volume
     from sketchcad.stones import summary
     r = S.result
+    if r is None:
+        return []
     vol = mesh_volume(*r.relief_mesh) if r.relief_mesh is not None else volume(r.shape)
     out = [f"{metal}, about {weight_grams(vol, metal):.2f} g"]
     return out + ([f"Stones: {summary(r.stones)}"] if r.stones else [])
 
 
 def _need_model():
-    if S.result is None:
+    if S.result is None and S.cast is None:
         raise ValueError("Build the model first.")
 
 
@@ -794,7 +824,9 @@ def export(fmt: str, name: str = "part", metal: str = "18k yellow gold", paper: 
     from sketchcad.geometry import export as write
     from sketchcad.printprep import export_print
     _need_model()
-    res, relief = S.result, S.result.relief_mesh
+    res, relief = S.result, S.result.relief_mesh if S.result else None
+    if res is None and fmt not in ("3mf", "stl", "html", "usdz", "glb"):
+        raise ValueError("A model made with Drawings to model is a mesh: save it as 3MF or STL.")
     p = f"/tmp/export.{fmt.split('-')[0]}"
     if fmt in ("pdf", "svg", "dxf"):
         from sketchcad.sheet import export_sheet
@@ -804,7 +836,7 @@ def export(fmt: str, name: str = "part", metal: str = "18k yellow gold", paper: 
     elif fmt in ("html", "usdz", "glb"):
         from sketchcad.share import export_view
         v, f = _preview_arrays()
-        export_view(p, v, f, res.stones, name, " × ".join(f"{x:.1f}" for x in np.ptp(v, axis=0)) + " mm", metal)
+        export_view(p, v, f, res.stones if res else [], name, " × ".join(f"{x:.1f}" for x in np.ptp(v, axis=0)) + " mm", metal)
         note = {"html": "Opens in any browser, with nothing to install.", "glb": "For the web, Android and 3D programs.",
                 "usdz": "Opens in 3D on an iPhone, iPad or Mac, and in your room with the camera."}[fmt]
     elif fmt == "step-relief" and relief is not None:
@@ -814,7 +846,7 @@ def export(fmt: str, name: str = "part", metal: str = "18k yellow gold", paper: 
         write(res.shape, p)
         note = "The smooth model, without its depth maps." if relief is not None else ""
     else:
-        pe = export_print(res.shape, relief, p, S.project.print, _tolerance(), name, pm=_print_mesh())
+        pe = export_print(res.shape if res else None, relief, p, S.project.print, _tolerance() if res else 0.01, name, pm=_print_mesh())
         note = (f"{pe.size[0]:.2f} × {pe.size[1]:.2f} × {pe.size[2]:.2f} mm, {pe.triangles:,} triangles, "
                 f"{pe.orient}. " + " ".join(pe.notes)).strip()
     return dict(path=p, note=note)
@@ -831,6 +863,87 @@ def thin_mask(rep, positions, normals) -> np.ndarray:
     """1 where the previewed surface is thinner than allowed, per corner."""
     p, n = (np.asarray(a, np.float32).reshape(-1, 3) for a in (positions, normals))
     return np.ascontiguousarray(rep.sample(p, n), np.float32).reshape(-1)
+
+
+# ------------------------------------------------------------------------ drawings to model, in one go
+def photo_set(paths: list[str], step: str = "") -> dict:
+    """Add photos (already written with write_file), or one sheet with several drawings on it, as
+    front, side and top."""
+    from sketchcad.pipeline import views_from_photos
+    views, why = views_from_photos(list(paths))
+    if len(views) < 2:
+        raise ValueError("Only one drawing was found in that picture. Pick photos of at least two sides, or a sheet "
+                         "with the drawings apart from each other.")
+    st = next((s for s in S.project.steps if s.id == step), S.project.steps[0])
+    for v in views:
+        v.step = st.id
+    S.project.views += views
+    S.project.base = views[0].id
+    S.changed()
+    return dict(state=state(), text=f"Found {', '.join(v.kind for v in views)}, told apart by {why}.")
+
+
+def can_cast() -> bool:
+    return len({v.kind for v in S.project.views if v.use_in_model and v.kind in DEPTH_KINDS}) >= 2
+
+
+def cast_read() -> dict:
+    """The parts found in the drawings, with a picture of each drawing tinted by part."""
+    import base64
+
+    from sketchcad.parts_look import TINTS, tint_image
+    from sketchcad.pipeline import read_views, usable_views
+    S.cast = S.reading = None
+    r = S.reading = read_views(S.project)
+    views, out = usable_views(S.project), []
+    for kind, d in r.drawings.items():
+        v, tint = views[kind], tint_image(d, r)
+        ys, xs = np.nonzero(tint[..., 3])
+        h, w = tint.shape[:2]
+        m = int(0.05 * max(np.ptp(xs), np.ptp(ys)))
+        x0, x1, y0, y1 = max(0, xs.min() - m), min(w, xs.max() + m), max(0, ys.min() - m), min(h, ys.max() + m)
+        photo = cv2.resize(cv2.imread(v.image_path, cv2.IMREAD_COLOR), (w, h), interpolation=cv2.INTER_AREA)[y0:y1, x0:x1]
+        a = tint[y0:y1, x0:x1, 3:].astype(np.float32) / 255
+        mix = (photo * (1 - a) + tint[y0:y1, x0:x1, 2::-1] * a).astype(np.uint8)
+        jpg = cv2.imencode(".jpg", mix, [cv2.IMWRITE_JPEG_QUALITY, 85])[1]
+        out.append(dict(kind=kind, view=v.id, x=x0 / d.px, y=y0 / d.px, w=(x1 - x0) / d.px, h=(y1 - y0) / d.px,
+                        jpg=base64.b64encode(jpg.tobytes()).decode()))
+    return dict(views=out, parts=[dict(name=p.name, colour=TINTS[j % len(TINTS)]) for j, p in enumerate(r.parts)])
+
+
+def cast_area(kind: str, x: float, y: float) -> dict | None:
+    """What a tapped area was read as."""
+    r = S.reading
+    i = r.drawings[kind].region_at(x, y) if r else 0
+    if not i:
+        return None
+    part = next((p for p in r.parts if i in p.seen.get(kind, [])), None)
+    op = next((o for o in r.openings if o.kind == kind and o.region == i), None)
+    return dict(text=f"This is part of the {part.name.lower()}." if part else "This is a hole right through." if op and op.through
+                else f"This is a recess {op.depth:.1f} mm deep." if op else "This area isn't used.",
+                depth=float(op.depth) if op and not op.through else 1.0)
+
+
+def cast_mark(kind: str, x: float, y: float, what: str, depth: float = 0.0) -> dict:
+    """Say what an area is ("solid", "hole", "recess" or "auto"), replacing what was said before."""
+    from sketchcad.pipeline import usable_views
+    d, v = S.reading.drawings[kind], usable_views(S.project)[kind]
+    i = d.region_at(x, y)
+    marks = [q for q in S.project.parts.marks if q[0] != v.id or d.region_at(q[1], q[2]) != i]
+    S.project.parts.marks = marks + ([[v.id, float(x), float(y), what, float(depth)]] if what != "auto" else [])
+    S.changed()
+    return state()
+
+
+def cast_build(progress) -> dict:
+    from sketchcad.pipeline import build as cast
+    S.result = S.pmesh = None
+    b = S.cast = cast(S.project, S.reading, lambda t: progress(str(t)))
+    rows = ([[level, t] for level, t in b.cast.notes if level != "ok"] + [["ask", t] for t in b.reading.questions]
+            + [["warning", t] for t in b.reading.notes if "not visible" not in t] + [q for q in b.cast.notes if q[0] == "ok"])
+    vol = float(b.cast.volume)
+    return dict(ok=True, issues=[], cast=[list(q) for q in rows], stones="", relief=False, size=[float(x) for x in b.cast.size],
+                volume=vol, weights={m: weight_grams(vol, m) for m in METALS})
 
 
 # ------------------------------------------------------------------------ files
@@ -870,7 +983,8 @@ def ring_size(system: int, text: str):
 COMMANDS = {f.__name__: f for f in (
     schema, state, new, patch, remove_view, add_step, remove_step, move_step, undo, redo, link, outline,
     remove_relief, check, ring_size, set_base, assist, line_up, length,
-    add_stone, find_sheet, straighten, match_check)}
+    add_stone, find_sheet, straighten, match_check,
+    photo_set, cast_read, cast_area, cast_mark)}
 
 
 def call(name: str, args_json: str) -> str:

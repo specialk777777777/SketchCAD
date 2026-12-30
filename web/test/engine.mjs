@@ -19,7 +19,7 @@ globalThis.manifoldWasm = manifold;
 const tests = path.join(root, "web", ".cache", "test-wheels");
 if (!fs.existsSync(tests))
   execFileSync(process.env.PYTHON || "python3", ["-m", "pip", "download", "-q", "--no-deps", "-d", tests,
-    "pytest==9.2.0", "pluggy==1.7.0", "iniconfig", "packaging", "pygments"], { stdio: "inherit" });
+    "pytest==9.2.0", "pluggy==1.7.0", "iniconfig", "packaging", "pygments", "trimesh==5.2.6"], { stdio: "inherit" });
 
 const py = await loadPyodide({ indexURL: path.join(engine, "pyodide") + path.sep });
 const site = py.runPython("import site; site.getsitepackages()[0]");
