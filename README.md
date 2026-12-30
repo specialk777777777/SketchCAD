@@ -61,6 +61,36 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
 - Every step is cached (in memory and in `.sketchcad_cache/` next to the project). Editing a
   drawing rebuilds only its step; the rest is reused, also after reopening the project.
 
+### Base drawing, scale and lining up
+
+![Origin and scale set on the base drawing with the magnifier, then the other views laid out around it](docs/lineup_demo.png)
+
+- **File ▸ New project** (Ctrl+N) asks roughly how big the item is and sets the grid (and the STL
+  accuracy) to suit. Any size works, from a stud to a table.
+- The first front view you add is the **base drawing** (marked *base* in the tree). Setup asks for
+  its origin, then its **scale**: drag across something whose real size you know and type that size.
+- Every other drawing **takes its scale and place from the base**: it opens with the base shown next
+  to it, to scale, edges running across like on a drafting sheet. If they match, press **Enter**.
+  If not, click the origin yourself, or use **Line up** (L): drag the other view into place, nudge it
+  with the arrow keys, Shift+wheel to change this drawing's scale.
+- **Scale and line-up** (settings, right) shows how each drawing got its size and how well it matches
+  (*Z lines up*, or *0.4 mm out of line*). Pick any other drawing to show, or *All of this step* for
+  the whole sheet; put it *beside* or *on top*. **Make base** changes the reference.
+- **Scale line** (K) gives any drawing its own scale: a ruler or coin in the photo will do.
+  Dimensions always win over it, and it covers what they leave open.
+
+### Grid, snapping and magnifier
+
+The switches are at the bottom right and in the **View** menu.
+
+- **Grid** (G): mm lines through the origin once the drawing has a size. **Grid…** sets the square and
+  its subdivisions (they show when you zoom in). The rulers read mm too.
+- **Snap lines** (S): points land on corners, edges, line middles, hole centres, pen lines and the
+  edges carried over from the other view. **Snap grid** (Shift+G): on the finest grid line showing,
+  unless a drawn line is closer. Hold **Alt** to place a point freely.
+- **Magnifier** (M): a close-up by the pointer that shows where the point will land and what it caught.
+- **F** fits the drawing and whatever is shown around it in the window.
+
 ### Linked sections and details
 
 - **Section line** (on a main view): drag the cutting line, then pick the section drawing (or add
@@ -98,8 +128,10 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
      round outline becomes an exact circle or ellipse. Turn it off for a view whose lines are
      meant to be slightly off (a gently bowed edge, a deliberate tilt). Raising **Smoothing**
      makes it snap more readily.
-3. **Dimension**: drag between two points and type the real size in mm.
-   Nearly-horizontal drags measure horizontal distance, nearly-vertical ones vertical; hold
+3. **Dimension**: drag between two points, or **click a straight edge or a circle**, and type the
+   real size right on the drawing. It starts with what the drawing measures now; Enter keeps it, Esc
+   drops it. Units and sums work: `2 cm`, `3/8 in`, `20 + 1.5`, and ring sizes: `US 7`, `UK N`, `EU 54`.
+   **Overall width / height** (under the list) dimension the whole outline. Nearly-horizontal drags measure horizontal distance, nearly-vertical ones vertical; hold
    Shift to snap. Double-click a row in the list to edit it.
    - **Ø** (diameter): drag across a circle edge to edge, at any angle. Sets its width *and*
      height at once.
@@ -129,7 +161,7 @@ body, which is **added** to, **cut** from, or **intersected** with everything ab
    counts as a speck.
 7. **Build 3D model**, look at the **3D model** tab, then **Print check** and **Send to slicer**
    (see *Printing* below), or **Export…** (Ctrl+E) for a 3MF, STL or STEP file.
-8. In a dimension, **Ring size** turns a US, UK or EU ring size into the inner diameter.
+8. In the full dimension window (the … button), **Ring size** turns a US, UK or EU ring size into the inner diameter.
 9. **Save** keeps everything (images are referenced by path) in a `.json` project file.
    **File ▸ Open recent** lists the last ten projects.
 10. **Undo / Redo** (Ctrl+Z, Ctrl+Shift+Z or Ctrl+Y) cover every change to drawings, dimensions,

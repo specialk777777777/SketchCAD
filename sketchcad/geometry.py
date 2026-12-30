@@ -298,8 +298,28 @@ def geometry_views(project: Project, step=None) -> list[View]:
     return vs
 
 
-def prepare(project: Project, views: list[View] | None = None) -> list[PreparedView]:
-    """Read outlines and map them to mm for a set of views that are sized together (one step)."""
+def _has_size(project: Project | None, v: View) -> bool:
+    return v.px_scale() > 0 or any(d.value > 0 and d.orient != "ang" for d in _dims_with_details(project, v))
+
+
+def _base_scale(project: Project, views: list[View]) -> float | None:
+    """The base drawing's mm per pixel, for a step that has no size of its own."""
+    base = project.base_view()
+    if base is None or any(v is base for v in views):
+        return None
+    try:
+        pv = next(p for p in prepare(project, geometry_views(project, project.step_of(base))) if p.view is base)
+    except (BuildError, StopIteration):
+        return None
+    return (pv.umap.mean_scale() + pv.vmap.mean_scale()) / 2
+
+
+def prepare(project: Project, views: list[View] | None = None, fallback_scale: float | None = None
+            ) -> list[PreparedView]:
+    """Read outlines and map them to mm for a set of views that are sized together (one step).
+    A view without a size on an axis takes it from the base drawing if that shows the same axis, else
+    from another view that does. fallback_scale (mm per px) is used if there is no size anywhere
+    (to line drawings up before any size is known); without it that is an error."""
     views = geometry_views(project) if views is None else views
     if not views:
         raise BuildError("No views are marked for the model. Label at least a front, side or top view.")
@@ -333,28 +353,50 @@ def prepare(project: Project, views: list[View] | None = None) -> list[PreparedV
     pending = []
     all_scales = []
     view_angles = {}
-    for pv in preps:
+    base = project.base_view()
+    base_axes: set[str] = set()     # axes whose size the base drawing has settled
+    by_base = sorted(preps, key=lambda pv: pv.view is not base)
+    for pv in by_base:
+        own = pv.view.px_scale()
+        if own:
+            all_scales.append(own)
         hs, vs, hints, angles = _dim_intervals(pv.view, pv.shape_px, project)
         all_scales += hints
         view_angles[id(pv)] = angles
         pts = np.concatenate([o.outer for o in pv.outlines_px])
         for which, iv, col in (("u", hs, 0), ("v", vs, 1)):
-            if iv:
-                m = solve_axis(iv)
+            if iv or own:
+                m = solve_axis(iv, own or None) if iv else AxisMap.uniform(own)
                 setattr(pv, which + "map", m)
                 axis = pv.frame[col]
                 ext = float(np.ptp(m(pts[:, col])))
-                if _sizes_axis(pv, col):
+                if _sizes_axis(pv, col) and axis not in base_axes:
                     extents[axis] = max(extents.get(axis, 0.0), ext)
+                    if pv.view is base:
+                        base_axes.add(axis)
             else:
                 pending.append((pv, which, col))
+    if not all_scales:
+        s = _base_scale(project, views) or fallback_scale
+        if s:
+            all_scales = [s]
     if not all_scales:
         raise BuildError("Add at least one dimension so the model has a real size.")
     global_scale = float(np.median(all_scales))
 
     # 2) Axes without dimensions: match the same model axis in another view, else an angle
     #    dimension in this view, else this view's other axis scale, else the median scale.
-    for pv, which, col in pending:
+    def settled(item) -> int:
+        """Best known first, so a drawing sized along one axis passes that scale to its other one."""
+        pv, which, col = item
+        if pv.frame[col] in extents and _sizes_axis(pv, col):
+            return 0
+        return 1 if (pv.vmap if which == "u" else pv.umap) is not None else 2
+
+    while pending:
+        item = min(pending, key=settled)
+        pending.remove(item)
+        pv, which, col = item
         axis = pv.frame[col]
         pts = np.concatenate([o.outer for o in pv.outlines_px])
         px_ext = float(np.ptp(pts[:, col]))
@@ -375,7 +417,8 @@ def prepare(project: Project, views: list[View] | None = None) -> list[PreparedV
 
     # 3) Map outlines to mm and centre them: on the marked origin if there is one, an axis sits at
     #    0, otherwise the middle of the outline.
-    for pv in preps:
+    base_mid: dict[str, float] = {}     # where the middle of the base's outline lies, from its origin
+    for pv in by_base:
         mapped = []
         for o in pv.outlines_px:
             f = lambda p: np.stack([pv.umap(p[:, 0]), pv.vmap(p[:, 1])], 1)
@@ -387,6 +430,15 @@ def prepare(project: Project, views: list[View] | None = None) -> list[PreparedV
         if has_origin:
             op = _orient_px(pv.view, np.array([pv.view.origin], float), pv.shape_px)[0]
             cu, cv_ = float(pv.umap(op[0])), float(pv.vmap(op[1]))
+        elif base_mid:
+            # No origin of its own: line it up with the base drawing along the axes both show.
+            if pv.frame[0] in base_mid and _sizes_axis(pv, 0):
+                cu -= base_mid[pv.frame[0]]
+            if pv.frame[1] in base_mid and _sizes_axis(pv, 1):
+                cv_ -= base_mid[pv.frame[1]]
+        if pv.view is base and has_origin:
+            mids = (allp.min(0) + allp.max(0)) / 2 - [cu, cv_]
+            base_mid = {pv.frame[c]: float(mids[c]) for c in (0, 1) if _sizes_axis(pv, c)}
         if pv.revolve_axis:
             kind, c = pv.revolve_axis
             ap = _orient_px(pv.view, np.array([[c, c]], float), pv.shape_px)[0]
@@ -1015,12 +1067,18 @@ def step_key(project: Project, step: Step) -> str:
     for v in project.views:
         if project.step_of(v) is step or v.kind == "detail":
             related[v.id] = v
+    base = project.base_view()
+    own = [v for v in project.views if project.step_of(v) is step]
+    if base is not None and base not in own and not any(_has_size(project, v) for v in own):
+        for v in project.views_in_step(project.step_of(base)):     # this step is sized by the base
+            related[v.id] = v
     for v in list(related.values()):
         if v.parent and project.view_by_id(v.parent):
             related[v.parent] = project.view_by_id(v.parent)
     data = {
         "settings": asdict(project.settings),
         "step": {"op": step.op, "id": step.id},
+        "base": base.id if base is not None and base.id in related else "",
         # Depth maps are applied after the body is built, so they don't change it.
         "views": sorted([dict({k: x for k, x in asdict(v).items() if k != "reliefs"},
                               _img=_file_sig(v.image_path)) for v in related.values()],
