@@ -94,7 +94,7 @@ def test_blend_hits_stations_and_wraps():
 
 
 def test_ring_sizes():
-    from sketchcad.app import ring_size_to_diameter
+    from sketchcad.ringsizes import ring_size_to_diameter
     assert ring_size_to_diameter(0, "7") == pytest.approx(17.32, abs=0.05)
     assert ring_size_to_diameter(2, "54") == pytest.approx(17.19, abs=0.05)
     assert ring_size_to_diameter(1, "O") == pytest.approx(17.73, abs=0.3)

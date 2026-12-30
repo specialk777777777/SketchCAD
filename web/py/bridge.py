@@ -1,0 +1,588 @@
+"""What the browser interface asks of SketchCAD. Runs in the page's worker, next to the same
+sketchcad package the desktop app uses. Everything crosses as JSON, except files and meshes."""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import traceback
+
+from sketchcad import lite
+
+lite.install()
+
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+
+from sketchcad import model as M  # noqa: E402
+from sketchcad.bundle import save_bundle, unpack_bundle  # noqa: E402
+from sketchcad.lighting import BACKGROUNDS, METALS, PRESETS, Lighting, weight_grams  # noqa: E402
+from sketchcad.model import Dimension, PrintSettings, Project, Relief, Settings, Step, View  # noqa: E402
+from sketchcad.puff import PUFF_PROFILES, PUFF_SIDES  # noqa: E402
+from sketchcad.finishing import HOLLOW_OPEN  # noqa: E402
+
+ROOT = "/project"
+OUTLINE_KINDS = ("front", "side", "top", "section")
+DEPTH_KINDS = ("front", "side", "top")
+
+
+# ------------------------------------------------------------------------ what can be edited
+def _f(key, label, type_, **kw):
+    return dict(key=key, label=label, type=type_, **kw)
+
+
+def _choice(key, label, options, **kw):
+    return _f(key, label, "choice", options=list(options), **kw)
+
+
+def schema() -> dict:
+    """The settings panels, as data. `when` is a list of [field, allowed values] that must all
+    hold for the field to be shown. Fields of the model that aren't listed here are added under
+    "More" by _with_new_fields, so a new setting is never out of reach in the browser."""
+    sec, path, solid = ["kind", ["section"]], ["kind", ["path"]], ["kind", list(DEPTH_KINDS)]
+    outl = ["kind", list(OUTLINE_KINDS)]
+    view = [
+        dict(title="Drawing", fields=[
+            _f("name", "Name", "text"),
+            _choice("kind", "Kind", M.VIEW_KINDS),
+            _f("step", "Step", "step"),
+            _choice("section_plane", "Plane", M.SECTION_PLANES, when=[["kind", ["section", "path"]]]),
+            _choice("section_mode", "Section makes", M.SECTION_MODES, when=[sec]),
+            _f("station", "Position (° around the axis, mm, or % of the path)", "number", when=[
+                sec, ["section_mode", ["loft", "sweep"]]]),
+            _f("follow_path", "Follow the front view's inner outline", "bool", when=[
+                sec, ["section_mode", ["loft"]]]),
+            _f("revolve_angle", "Revolve angle (°)", "number", min=1, max=360, when=[
+                sec, ["section_mode", ["auto", "revolve"]]]),
+            _f("use_in_model", "Use in 3D model", "bool"),
+            _f("flip_h", "Mirror left/right", "bool"),
+            _f("flip_v", "Mirror up/down", "bool"),
+        ]),
+        dict(title="Reading the lines", fields=[
+            _f("threshold", "Ink threshold (0 = auto)", "int", min=0, max=254),
+            _f("close_gaps", "Close gaps (px)", "int", min=0, max=40),
+            _f("holes", "Inner closed shapes are holes", "bool", when=[outl]),
+            _choice("symmetry", "Symmetric", M.SYMMETRY_MODES, when=[outl]),
+            _choice("fit", "Curve fit", M.FIT_MODES, when=[outl]),
+            _f("smoothing", "Smoothing", "int", min=0, max=10),
+            _f("corner_angle", "Corner angle (°)", "number", min=10, max=150, when=[outl]),
+            _f("snap", "Snap to clean shapes", "bool", when=[outl]),
+        ]),
+        dict(title="Path", when=[path], fields=[
+            _f("twist", "Twist (°)", "number"),
+            _f("taper", "Size at the end (%)", "number", min=1, max=1000),
+            _f("turns", "Turns", "number", min=0.05, max=200),
+            _f("rise", "Rise (mm)", "number"),
+            _f("height_graph", "Height graph", "path"),
+            _f("width_rails", "Width rails", "path"),
+            _choice("rail_fit", "Fit to rails", M.RAIL_FITS),
+        ]),
+        dict(title="Puff", when=[solid], fields=[
+            _f("puff", "Thickness (mm, 0 = off)", "number", min=0, max=200),
+            _choice("puff_profile", "Profile", PUFF_PROFILES),
+            _f("puff_edge", "Edge width (mm, 0 = to the middle)", "number", min=0),
+            _choice("puff_side", "Sides", PUFF_SIDES),
+        ]),
+    ]
+    rep = lambda *w: [["repeat", [r for r in M.REPEAT_MODES if r.startswith(w)]]]
+    step = [
+        dict(title="Step", fields=[
+            _f("name", "Name", "text"),
+            _choice("op", "Combines by", M.STEP_OPS),
+            _f("enabled", "Include this step", "bool"),
+            _f("offset", "Move X, Y, Z (mm)", "vec3"),
+            _f("rotate", "Turn about X, Y, Z (°)", "vec3"),
+        ]),
+        dict(title="Repeat", fields=[
+            _choice("repeat", "Repeat", M.REPEAT_MODES),
+            _f("copies", "Copies", "int", min=1, max=500, when=rep("around", "along", "row")),
+            _f("span", "Spread (°)", "number", min=1, max=360, when=rep("around")),
+            _f("spacing", "Spacing (mm)", "number", when=rep("row")),
+            _f("repeat_path", "Path", "path", when=rep("along")),
+            _f("path_align", "Turn with the path", "bool", when=rep("along")),
+            _f("alternate", "Turn every other copy (°)", "number", when=rep("along")),
+        ]),
+        dict(title="Finishing", fields=[
+            _f("round_edges", "Round edges (mm)", "number", min=0),
+            _f("round_join", "Round the join (mm)", "number", min=0),
+            _f("hollow", "Hollow to a wall of (mm)", "number", min=0),
+            _choice("hollow_open", "Open side", HOLLOW_OPEN),
+        ]),
+    ]
+    relief = [dict(title="Depth map", fields=[
+        _f("name", "Name", "text"),
+        _f("enabled", "Use in model", "bool"),
+        _f("height", "Height, black to white (mm)", "number"),
+        _f("offset", "Base plane height (mm)", "number"),
+        _f("invert", "Invert", "bool"),
+        _f("blur", "Smooth (px)", "number", min=0),
+        _f("resolution", "Detail (mm)", "number", min=0.005, max=1),
+        _f("scale", "Size (drawing px per map px)", "number", min=0.001),
+        _f("rotation", "Rotation (°)", "number"),
+        _choice("mapping", "Mapping", M.RELIEF_MAPPINGS),
+        _choice("wrap_axis", "Band axis", ("auto", "X", "Y", "Z"), when=[["mapping", ["wrap"]]]),
+        _f("repeat", "Repeat around (0 = once)", "int", min=0, max=500, when=[["mapping", ["wrap"]]]),
+        _f("from_back", "Far side / inside of the band", "bool"),
+        _f("along_normal", "Push along the surface", "bool"),
+        _f("pierce", "Cut through below (0 to 1, 0 = off)", "number", min=0, max=1),
+        _choice("stage", "Apply to", ("final", "step")),
+    ])]
+    settings = [dict(title="Model", fields=[
+        _choice("blend", "Loft blending", M.BLEND_MODES),
+        _f("loft_smooth", "Smooth loft surfaces", "bool"),
+        _f("loft_samples", "Loft steps", "int", min=4, max=200),
+        _f("fillet", "Round every edge (mm)", "number", min=0),
+        _f("stl_tolerance", "STL accuracy (mm)", "number", min=0.001, max=1),
+        _f("min_area_frac", "Ignore specks below (fraction of image)", "number", min=0, max=0.2),
+    ])]
+    prn = [dict(title="Printing", fields=[
+        _choice("orient", "Which way up", M.PRINT_ORIENTS),
+        _f("shrink_pct", "Casting shrinkage (%)", "number", min=0, max=20),
+        _f("min_wall", "Thinnest wall allowed (mm)", "number", min=0.05),
+        _f("on_plate", "Put on the build plate", "bool"),
+    ])]
+    return dict(
+        view=_with_new_fields(view, View, ("image_path", "id", "smooth")),
+        step=_with_new_fields(step, Step, ("id",)),
+        relief=_with_new_fields(relief, Relief, ("image_path", "id", "x", "y", "applied", "opacity")),
+        settings=_with_new_fields(settings, Settings, ()),
+        print=_with_new_fields(prn, PrintSettings, ("format",)),
+        metals={k: list(c) for k, (c, _d) in METALS.items()}, presets=PRESETS, backgrounds=BACKGROUNDS,
+        lighting=Lighting().to_dict())
+
+
+def _with_new_fields(groups: list[dict], cls, skip) -> list[dict]:
+    known = {f["key"] for g in groups for f in g["fields"]} | set(skip)
+    kinds = {"bool": "bool", "int": "int", "float": "number", "str": "text"}
+    extra = []
+    for name, f in cls.__dataclass_fields__.items():
+        t = f.type if isinstance(f.type, str) else getattr(f.type, "__name__", "")
+        if name not in known and t in kinds:
+            extra.append(_f(name, name.replace("_", " ").capitalize(), kinds[t]))
+    return groups + ([dict(title="More", fields=extra)] if extra else [])
+
+
+# ------------------------------------------------------------------------ the open project
+class Session:
+    def __init__(self):
+        self.reset(Project())
+
+    def reset(self, project: Project):
+        self.project = project
+        self.project.path = None        # nothing to keep on disk here: only the memory cache is used
+        self.result = None
+        self.pmesh = None
+        self.undo, self.redo = [], []
+        self.last = self._snap()
+
+    def _snap(self) -> str:
+        return json.dumps(self.project.snapshot())
+
+    def changed(self):
+        s = self._snap()
+        if s != self.last:
+            self.undo = (self.undo + [self.last])[-100:]
+            self.redo.clear()
+            self.last = s
+
+    def step_back(self, frm: list, to: list):
+        if frm:
+            to.append(self.last)
+            self.last = frm.pop()
+            self.project = Project.from_json(json.loads(self.last))
+
+
+S = Session()
+
+
+def _view(vid: str) -> View:
+    v = S.project.view_by_id(vid)
+    if v is None:
+        raise ValueError("That drawing isn't in the project any more.")
+    return v
+
+
+def _free_path(name: str) -> str:
+    os.makedirs(ROOT, exist_ok=True)
+    base, ext = os.path.splitext(os.path.basename(name).replace("/", "_") or "image")
+    p, k = os.path.join(ROOT, base + ext), 1
+    while os.path.exists(p):
+        k += 1
+        p = os.path.join(ROOT, f"{base}-{k}{ext}")
+    return p
+
+
+def state() -> dict:
+    d = S.project.snapshot()
+    for vd, v in zip(d["views"], S.project.views):
+        vd["_step"] = S.project.step_of(v).id
+        vd["_mode"] = v.effective_section_mode()
+        fr = v.frame()
+        vd["_frame"] = list(fr) if fr else None
+        for r in vd["reliefs"]:
+            r["_size"] = _image_size(r["image_path"])
+    d.update(canUndo=bool(S.undo), canRedo=bool(S.redo), hasModel=S.result is not None)
+    return d
+
+
+_SIZES: dict[str, list[int]] = {}
+
+
+def _image_size(p: str) -> list[int]:
+    if p not in _SIZES:
+        g = cv2.imread(p, cv2.IMREAD_UNCHANGED)
+        _SIZES[p] = [int(g.shape[1]), int(g.shape[0])] if g is not None else [0, 0]
+    return _SIZES[p]
+
+
+# ------------------------------------------------------------------------ commands
+def new() -> dict:
+    S.reset(Project())
+    _SIZES.clear()
+    shutil.rmtree(ROOT, ignore_errors=True)
+    return state()
+
+
+def write_file(name: str, data) -> str:
+    p = _free_path(name)
+    with open(p, "wb") as f:
+        f.write(data.to_py() if hasattr(data, "to_py") else data)
+    return p
+
+
+def add_view(name: str, data, step: str = "", kind: str = "") -> dict:
+    p = write_file(name, data)
+    if cv2.imread(p, cv2.IMREAD_GRAYSCALE) is None:
+        os.remove(p)
+        raise ValueError(f"{name} couldn't be read as an image.")
+    base = os.path.splitext(os.path.basename(name))[0]
+    st = next((s for s in S.project.steps if s.id == step), S.project.steps[0])
+    if kind not in M.VIEW_KINDS:
+        kind = next((k for k in M.VIEW_KINDS if k in base.lower()), "")
+    if not kind:
+        used = {v.kind for v in S.project.views_in_step(st)}
+        kind = next((g for g in DEPTH_KINDS if g not in used), "reference")
+    generic = base.lower().startswith(("image", "img", "photo")) or not base
+    v = View(p, kind, kind.capitalize() if generic else base, step=st.id)
+    S.project.views.append(v)
+    S.changed()
+    return dict(state=state(), id=v.id)
+
+
+def patch(target: str, ident: str, fields: dict) -> dict:
+    """Change fields of a view, step, relief ("viewid/reliefid"), settings or print."""
+    if target == "view":
+        obj = _view(ident)
+    elif target == "step":
+        obj = next(s for s in S.project.steps if s.id == ident)
+    elif target == "relief":
+        obj = _relief(ident)
+    else:
+        obj = {"settings": S.project.settings, "print": S.project.print}[target]
+    for k, val in fields.items():
+        if k not in type(obj).__dataclass_fields__ or k in ("id", "image_path"):
+            raise ValueError(f"Unknown setting {k}")
+        if k == "dimensions":
+            keep = set(Dimension.__dataclass_fields__)
+            val = [Dimension(**{a: b for a, b in d.items() if a in keep}) for d in val]
+        else:
+            old = getattr(obj, k)
+            if isinstance(old, bool):
+                val = bool(val)
+            elif isinstance(old, int) and val is not None:
+                val = int(val)
+            elif isinstance(old, float) and val is not None:
+                val = float(val)
+        setattr(obj, k, val)
+    S.changed()
+    return state()
+
+
+def _relief(ident: str) -> Relief:
+    vid, rid = ident.split("/")
+    return next(r for r in _view(vid).reliefs if r.id == rid)
+
+
+def remove_view(vid: str) -> dict:
+    v = _view(vid)
+    S.project.views.remove(v)
+    for c in S.project.views:
+        if c.parent == vid:
+            c.parent, c.marker = None, None
+        c.height_graph = "" if c.height_graph == vid else c.height_graph
+        c.width_rails = "" if c.width_rails == vid else c.width_rails
+    for st in S.project.steps:
+        st.repeat_path = "" if st.repeat_path == vid else st.repeat_path
+    S.changed()
+    return state()
+
+
+def add_step() -> dict:
+    st = Step(name=f"Step {len(S.project.steps) + 1}")
+    S.project.steps.append(st)
+    S.changed()
+    return dict(state=state(), id=st.id)
+
+
+def remove_step(sid: str) -> dict:
+    if len(S.project.steps) < 2:
+        raise ValueError("A project needs at least one step.")
+    st = next(s for s in S.project.steps if s.id == sid)
+    for v in list(S.project.views_in_step(st)):
+        S.project.views.remove(v)
+    S.project.steps.remove(st)
+    S.changed()
+    return state()
+
+
+def move_step(sid: str, delta: int) -> dict:
+    ss = S.project.steps
+    # Drawings with no step of their own belong to whichever is first, so pin them down first.
+    for v in S.project.views:
+        v.step = S.project.step_of(v).id
+    i = next(i for i, s in enumerate(ss) if s.id == sid)
+    j = min(max(i + delta, 0), len(ss) - 1)
+    ss.insert(j, ss.pop(i))
+    S.changed()
+    return state()
+
+
+def undo() -> dict:
+    S.step_back(S.undo, S.redo)
+    return state()
+
+
+def redo() -> dict:
+    S.step_back(S.redo, S.undo)
+    return state()
+
+
+def link(parent: str, child: str, marker) -> dict:
+    p, c = _view(parent), _view(child)
+    if p is c:
+        raise ValueError("A drawing can't be a section or detail of itself.")
+    c.parent, c.marker = p.id, [float(x) for x in marker]
+    if c.kind == "section" and c.section_mode in ("auto", "loft", "sweep"):
+        c.section_mode = "sweep" if p.kind == "path" else "loft"
+    S.changed()
+    return state()
+
+
+# ------------------------------------------------------------------------ reading a drawing
+def _thin(p: np.ndarray, n: int = 1500) -> list:
+    p = np.asarray(p, float).reshape(-1, 2)
+    return np.round(p[::max(1, len(p) // n)], 1).tolist()
+
+
+def outline(vid: str) -> dict:
+    """What the program reads in a drawing: outline and holes, the fitted curves, and the points a
+    marker can snap to. All in the drawing's own pixels."""
+    from sketchcad.curves import fit_outline, segments_to_polyline
+    from sketchcad.geometry import view_mask
+    from sketchcad.silhouette import outlines
+    v = _view(vid)
+    out = dict(id=vid, shapes=[], fitted=[], snaps=[], message="", closed=True)
+    if v.kind == "path":
+        from sketchcad.sweep import SweepError, path_lines
+        try:
+            pts, closed, rails = path_lines(v, cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE))
+        except SweepError as ex:
+            return dict(out, message=str(ex))
+        out["fitted"] = [_thin(p) for p in [pts] + list(rails or [])]
+        out["closed"] = bool(closed)
+        out["message"] = f"{'Closed' if closed else 'Open'} path traced" + (" between two rails" if rails else "")
+        return out
+    if v.kind not in OUTLINE_KINDS:
+        return out
+    gray = cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE)
+    mask, _ = view_mask(v, gray, S.project)
+    ols = outlines(mask, S.project.settings.min_area_frac)
+    out["message"] = (f"{len(ols)} closed shape{'s' if len(ols) != 1 else ''} found" if ols else
+                      "No closed outline found. Try Crop, Close gaps or Ink threshold.")
+    hints = [d.value / d.pixel_length() for w in [v] + S.project.views for d in w.dimensions
+             if d.pixel_length() > 0 and d.value > 0]
+    scale = float(np.median(hints)) if hints else 0.05
+
+    def middle(p, name):
+        lo, hi = p.min(0), p.max(0)
+        return [float(lo[0] + hi[0]) / 2, float(lo[1] + hi[1]) / 2, name]
+
+    for o in ols:
+        out["shapes"].append([_thin(o.outer)] + [_thin(h) for h in o.holes])
+        for poly in [o.outer] + list(o.holes):
+            segs = fit_outline(poly, v.fit if v.smooth else "lines", v.smoothing, v.corner_angle, scale=scale,
+                               snap=v.snap)
+            out["fitted"].append(_thin(segments_to_polyline(segs)))
+            if len(segs) > 1:
+                out["snaps"] += [[float(s.pts[0][0]), float(s.pts[0][1]), "corner"] for s in segs]
+    holes = sorted((h for o in ols for h in o.holes), key=lambda h: -float(np.prod(np.ptp(h, axis=0))))
+    out["snaps"] += [middle(h, "hole centre") for h in holes[:6]]
+    if ols:
+        out["snaps"].append(middle(np.concatenate([o.outer for o in ols]), "outline middle"))
+        if len(ols) > 1:
+            out["snaps"] += [middle(o.outer, "shape middle") for o in ols[:6]]
+    return out
+
+
+# ------------------------------------------------------------------------ depth maps
+def add_relief(vid: str, name: str, data) -> dict:
+    v = _view(vid)
+    if v.kind not in DEPTH_KINDS:
+        raise ValueError("Depth maps go on a front, side or top view.")
+    p = write_file(name, data)
+    w, h = _image_size(p)
+    if not w:
+        raise ValueError(f"{name} couldn't be read as an image.")
+    r = Relief(p, name=os.path.splitext(os.path.basename(name))[0])
+    pts = [q for s in outline(vid)["shapes"] for q in s[0]]
+    g = _image_size(v.image_path)
+    lo, hi = (np.min(pts, 0), np.max(pts, 0)) if pts else (np.zeros(2), np.array(g, float))
+    r.x, r.y = [float(c) for c in (lo + hi) / 2]
+    r.scale = float(min((hi - lo) / [w, h]))
+    v.reliefs.append(r)
+    S.changed()
+    return dict(state=state(), id=r.id)
+
+
+def remove_relief(ident: str) -> dict:
+    r = _relief(ident)
+    _view(ident.split("/")[0]).reliefs.remove(r)
+    S.changed()
+    return state()
+
+
+# ------------------------------------------------------------------------ building
+def _issue(i) -> dict:
+    return dict(level=i.level, view=i.view, message=i.message)
+
+
+def check() -> list[dict]:
+    from sketchcad.advisor import check as run
+    return [_issue(i) for i in run(S.project)]
+
+
+def build(progress, upto: str = "") -> dict:
+    """Build the model. The preview mesh is fetched separately with preview_mesh()."""
+    from sketchcad.advisor import Issue
+    from sketchcad.geometry import BuildError, bbox, build_report, volume
+    issues = check()
+    S.pmesh = None
+    if any(i["level"] == "error" for i in issues):
+        S.result = None
+        return dict(ok=False, issues=issues)
+    try:
+        res = build_report(S.project, upto=upto or None, progress=lambda t: progress(str(t)))
+    except Exception as ex:  # noqa: BLE001  (shown to the user, never lost)
+        S.result = None
+        if not isinstance(ex, BuildError):
+            traceback.print_exc(file=sys.stderr)
+        msg = str(ex) if isinstance(ex, BuildError) else f"{type(ex).__name__}: {ex}"
+        return dict(ok=False, issues=issues + [_issue(Issue("error", None, msg))])
+    S.result = res
+    issues += [_issue(Issue("warning", None, w)) for w in res.warnings]
+    if res.relief_mesh is not None:
+        from sketchcad.relief import mesh_volume
+        size, vol = np.ptp(res.relief_mesh[0], axis=0), mesh_volume(*res.relief_mesh)
+    else:
+        size, vol = bbox(res.shape), volume(res.shape)
+    return dict(ok=True, issues=issues, size=[float(x) for x in size], volume=float(vol),
+                weights={m: weight_grams(vol, m) for m in METALS},
+                relief=res.relief_mesh is not None,
+                steps=[dict(id=s.step_id, name=s.name, cached=s.cached) for s in res.steps])
+
+
+def preview_mesh():
+    """(positions, normals), float32, three corners per triangle: smooth, with crisp edges."""
+    from sketchcad.geometry import mesh, preview_tolerance
+    from sketchcad.meshutil import shaded
+    v, f = S.result.relief_mesh if S.result.relief_mesh is not None else \
+        mesh(S.result.shape, *preview_tolerance(S.result.shape))
+    corners, _, normals = shaded(np.asarray(v), np.asarray(f))
+    return (np.ascontiguousarray(corners, np.float32).reshape(-1),
+            np.ascontiguousarray(normals, np.float32).reshape(-1))
+
+
+def _print_mesh():
+    from sketchcad.printprep import print_mesh
+    if S.pmesh is None:
+        S.pmesh = print_mesh(S.result.shape, S.result.relief_mesh, S.project.settings.stl_tolerance)
+    return S.pmesh
+
+
+def _need_model():
+    if S.result is None:
+        raise ValueError("Build the model first.")
+
+
+def export(fmt: str, name: str = "part") -> dict:
+    from sketchcad.geometry import export as write
+    from sketchcad.printprep import export_print
+    _need_model()
+    p = f"/tmp/export.{fmt}"
+    if fmt == "step":
+        write(S.result.shape, p)
+        note = "STEP can't hold depth-map relief, so it is the model without it." if S.result.relief_mesh is not None else ""
+    else:
+        pe = export_print(S.result.shape, S.result.relief_mesh, p, S.project.print,
+                          S.project.settings.stl_tolerance, name, pm=_print_mesh())
+        note = (f"{pe.size[0]:.2f} × {pe.size[1]:.2f} × {pe.size[2]:.2f} mm, {pe.triangles:,} triangles, "
+                f"{pe.orient}. " + " ".join(pe.notes)).strip()
+    return dict(path=p, note=note)
+
+
+def print_check() -> dict:
+    from sketchcad.printprep import thin_walls
+    _need_model()
+    rep = thin_walls(_print_mesh(), S.project.print.min_wall)
+    return dict(summary=rep.summary(), report=rep)
+
+
+def thin_mask(rep, positions, normals) -> np.ndarray:
+    """1 where the previewed surface is thinner than allowed, per corner."""
+    p, n = (np.asarray(a, np.float32).reshape(-1, 3) for a in (positions, normals))
+    return np.ascontiguousarray(rep.sample(p, n), np.float32).reshape(-1)
+
+
+# ------------------------------------------------------------------------ files
+def save(name: str = "project") -> str:
+    p = "/tmp/save.sketchcad"
+    save_bundle(S.project, p)
+    return p
+
+
+def open_file(name: str, data) -> dict:
+    src = "/tmp/" + (os.path.splitext(os.path.basename(name))[0] or "project") + ".sketchcad"
+    with open(src, "wb") as f:
+        f.write(data.to_py() if hasattr(data, "to_py") else data)
+    fresh = "/project-opening"
+    shutil.rmtree(fresh, ignore_errors=True)
+    try:
+        project = Project.load(unpack_bundle(src, fresh))      # only then drop the open project
+    except Exception:
+        shutil.rmtree(fresh, ignore_errors=True)
+        raise
+    finally:
+        os.remove(src)
+    shutil.rmtree(ROOT, ignore_errors=True)
+    shutil.move(fresh, ROOT)
+    for o in [x for v in project.views for x in [v, *v.reliefs]]:
+        o.image_path = ROOT + o.image_path[len(fresh):] if o.image_path.startswith(fresh) else o.image_path
+    _SIZES.clear()
+    S.reset(project)
+    return state()
+
+
+def ring_size(system: int, text: str):
+    from sketchcad.ringsizes import ring_size_to_diameter
+    return ring_size_to_diameter(int(system), text)
+
+
+COMMANDS = {f.__name__: f for f in (
+    schema, state, new, patch, remove_view, add_step, remove_step, move_step, undo, redo, link, outline,
+    remove_relief, check, ring_size)}
+
+
+def call(name: str, args_json: str) -> str:
+    """JSON in, JSON out, for the commands that carry no files."""
+    return json.dumps(COMMANDS[name](*json.loads(args_json)))

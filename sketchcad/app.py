@@ -32,6 +32,7 @@ from .model import (BLEND_MODES, FIT_MODES, RAIL_FITS, REPEAT_MODES, SECTION_MOD
                     Dimension, Project, Relief, Settings, Step, View)
 from .curves import fit_outline
 from . import petrel_qt as P
+from .ringsizes import ring_size_to_diameter
 from .silhouette import outlines
 
 DIM_COLOR = QColor(P.C["red"])
@@ -69,27 +70,6 @@ def np_to_qimage(gray: np.ndarray) -> QImage:
 
 
 # ----------------------------------------------------------------------------- dialogs
-UK_LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-
-
-def ring_size_to_diameter(system: int, text: str) -> float | None:
-    """Inner diameter (mm) from a ring size. 0 = US/Canada, 1 = UK/Australia, 2 = EU/ISO."""
-    t = text.strip().upper().replace("½", ".5").replace(" ", "")
-    try:
-        if system == 0:                       # US: 0 -> 11.63 mm, +0.8128 mm per size
-            return round(11.63 + 0.8128 * float(t), 2)
-        if system == 2:                       # ISO 8653: size = inner circumference in mm
-            return round(float(t) / np.pi, 2)
-        half = t.endswith(".5")
-        letter = t.rstrip(".5")[:1]
-        if letter not in UK_LETTERS:
-            return None
-        us = (UK_LETTERS.index(letter) - UK_LETTERS.index("A")) / 2 + 0.5 + (0.25 if half else 0)
-        return round(11.63 + 0.8128 * us, 2)
-    except ValueError:
-        return None
-
-
 class SettingsDialog(QDialog):
     def __init__(self, parent, st: Settings):
         super().__init__(parent)
@@ -1541,7 +1521,8 @@ class MainWindow(QMainWindow):
             fm.addAction(a)
         self.recent_menu = fm.addMenu("Open recent")
         self.recent_menu.aboutToShow.connect(self._fill_recent)
-        for a in (act("Save project", self.save, "Ctrl+S"), act("Save project as…", self.save_as, "Ctrl+Shift+S")):
+        for a in (act("Save project", self.save, "Ctrl+S"), act("Save project as…", self.save_as, "Ctrl+Shift+S"),
+                  act("Save as one file (for iPad)…", self.save_one_file)):
             fm.addAction(a)
         fm.addSeparator()
         fm.addAction(act("Quit", self.close, "Ctrl+Q"))
@@ -2905,12 +2886,15 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Check each view's Kind on the right, then add dimensions with the Dimension tool.")
 
     def open_dialog(self):
-        p, _ = QFileDialog.getOpenFileName(self, "Open project", "", "SketchCAD project (*.json)")
+        p, _ = QFileDialog.getOpenFileName(self, "Open project", "", "SketchCAD projects (*.json *.sketchcad)")
         if p:
             self.open_project(p)
 
     def open_project(self, path):
         try:
+            if path.lower().endswith(".sketchcad"):     # one-file project (from the iPad version)
+                from .bundle import open_bundle
+                path = open_bundle(path)
             self.project = Project.load(path)
         except Exception as ex:
             QMessageBox.critical(self, "Open failed", str(ex))
@@ -2942,6 +2926,26 @@ class MainWindow(QMainWindow):
         if p:
             self.project.path = p
             self.save()
+
+    def save_one_file(self):
+        """The project and its images in one .sketchcad file, for the iPad version or for sharing."""
+        from .bundle import save_bundle
+        base = os.path.splitext(self.project.path or "part")[0].replace(".sketchcad", "")
+        p, _ = QFileDialog.getSaveFileName(self, "Save as one file", base + ".sketchcad",
+                                           "One-file project (*.sketchcad)")
+        if not p:
+            return
+        if not p.lower().endswith(".sketchcad"):
+            p += ".sketchcad"
+        try:
+            missing = save_bundle(self.project, p)
+        except OSError as ex:
+            QMessageBox.critical(self, "Save failed", str(ex))
+            return
+        if missing:
+            QMessageBox.warning(self, "Images missing", "Saved, but these images weren't found, so they're "
+                                "not in the file:\n" + "\n".join(missing))
+        self.statusBar().showMessage(f"Saved {p}: open it in the iPad version or on another computer.", 8000)
 
     def remove_view(self):
         v = self.current
