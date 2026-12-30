@@ -258,7 +258,7 @@ def find_sheet(img: np.ndarray) -> np.ndarray | None:
         return None
     c = cv2.convexHull(max(cs, key=cv2.contourArea))
     area, total = cv2.contourArea(c), small.size
-    if not 0.15 * total < area < 0.97 * total:
+    if not 0.08 * total < area < 0.97 * total:
         return None
     peri = cv2.arcLength(c, True)
     for eps in (0.01, 0.02, 0.03, 0.05, 0.08):
@@ -271,8 +271,28 @@ def find_sheet(img: np.ndarray) -> np.ndarray | None:
     on_border = ((q[:, 0] < 3) | (q[:, 1] < 3) | (q[:, 0] > small.shape[1] - 4) | (q[:, 1] > small.shape[0] - 4)).sum()
     if on_border >= 3:
         return None
+    # Sharpen the corners: a straight line through the middle of each side, crossed with the next.
+    edge = max(cs, key=cv2.contourArea)[:, 0, :].astype(float)
     q = order_corners(q)
-    return (q + 0.5) / f
+    sides = []
+    for a, b in zip(q, np.roll(q, -1, 0)):
+        d = (b - a) / max(1e-9, np.linalg.norm(b - a))
+        t, off = (edge - a) @ d, np.abs((edge - a) @ np.array([-d[1], d[0]]))
+        near = edge[(off < 5) & (t > 0.12 * np.linalg.norm(b - a)) & (t < 0.88 * np.linalg.norm(b - a))]
+        if len(near) < 8:
+            return (q + 0.5) / f
+        vx, vy, x0, y0 = cv2.fitLine(near.astype(np.float32), cv2.DIST_HUBER, 0, 0.01, 0.01).ravel()
+        sides.append(np.cross([x0, y0, 1.0], [x0 + vx, y0 + vy, 1.0]))
+    out = []
+    for k in range(4):
+        c = np.cross(sides[k - 1], sides[k])
+        if abs(c[2]) < 1e-9:
+            return (q + 0.5) / f
+        out.append(c[:2] / c[2])
+    out = np.array(out)
+    if np.abs(out - q).max() > 0.08 * max(small.shape):
+        out = q
+    return (out + 0.5) / f
 
 
 def order_corners(q: np.ndarray) -> np.ndarray:
@@ -309,10 +329,12 @@ def straighten(img: np.ndarray, quad: np.ndarray, ratio: float = 0.0) -> tuple[n
         k2 = np.cross(m1, m3) @ m4 / (np.cross(m2, m3) @ m4)
         k3 = np.cross(m1, m3) @ m2 / (np.cross(m4, m3) @ m2)
         n2, n3 = k2 * m2 - m1, k3 * m4 - m1                  # along the height, along the width
-        if abs(n2[2]) > 0.02 and abs(n3[2]) > 0.02:
+        f2 = 0.0                                             # focal length squared, in pixels
+        if abs(n2[2]) > 0.05 and abs(n3[2]) > 0.05:
             f2 = -(n2[0] * n3[0] + n2[1] * n3[1]) / (n2[2] * n3[2])
-            if (0.4 * max(w, h)) ** 2 < f2 < (4 * max(w, h)) ** 2:
-                wh = math.sqrt((n3[:2] @ n3[:2] / f2 + n3[2] ** 2) / (n2[:2] @ n2[:2] / f2 + n2[2] ** 2))
+        if not (0.5 * max(w, h)) ** 2 < f2 < (3 * max(w, h)) ** 2:
+            f2 = (0.8 * max(w, h)) ** 2                      # a phone's main camera, near enough
+        wh = math.sqrt((n3[:2] @ n3[:2] / f2 + n3[2] ** 2) / (n2[:2] @ n2[:2] / f2 + n2[2] ** 2))
     except (ZeroDivisionError, FloatingPointError):
         pass
     long = max(wh, 1 / wh)
@@ -327,6 +349,49 @@ def straighten(img: np.ndarray, quad: np.ndarray, ratio: float = 0.0) -> tuple[n
     W, H = max(16, int(round(W))), max(16, int(round(H)))
     M = cv2.getPerspectiveTransform(q.astype(np.float32), np.float32([[0, 0], [W, 0], [W, H], [0, H]]))
     return cv2.warpPerspective(img, M, (W, H), flags=cv2.INTER_AREA if W < top else cv2.INTER_CUBIC), M
+
+
+def move_marks(view, M: np.ndarray, children=()) -> None:
+    """Carry everything marked on a drawing over to its straightened photo. children: the views whose
+    section line or detail circle is drawn on this one."""
+    def at(x, y):
+        q = cv2.perspectiveTransform(np.float64([[[x, y]]]), M)[0, 0]
+        return float(q[0]), float(q[1])
+
+    def grow(x, y):              # how much a small length near (x, y) is enlarged
+        a, b, c = np.array(at(x, y)), np.array(at(x + 1, y)), np.array(at(x, y + 1))
+        return math.sqrt(abs(float(np.cross(np.append(b - a, 0), np.append(c - a, 0))[2])))
+
+    def marks(m):
+        if m is None:
+            return None
+        if len(m) == 3:          # circle: centre and radius
+            return [*at(m[0], m[1]), m[2] * grow(m[0], m[1])]
+        return [*at(m[0], m[1]), *at(m[2], m[3]), *m[4:]]
+
+    for d in view.dimensions:
+        d.x1, d.y1 = at(d.x1, d.y1)
+        d.x2, d.y2 = at(d.x2, d.y2)
+        if d.orient == "ang":
+            d.x3, d.y3 = at(d.x3, d.y3)
+    if view.crop:
+        x, y, w, h = view.crop
+        q = np.array([at(x, y), at(x + w, y), at(x + w, y + h), at(x, y + h)])
+        lo, hi = q.min(0), q.max(0)
+        view.crop = [float(lo[0]), float(lo[1]), float(hi[0] - lo[0]), float(hi[1] - lo[1])]
+    if view.scale > 0:           # mm per pixel, judged at the middle of the marks or the origin
+        x, y = view.origin or (0.0, 0.0)
+        view.scale /= max(1e-9, grow(x, y))
+    view.axis, view.boundary, view.scale_line = marks(view.axis), marks(view.boundary), marks(view.scale_line)
+    if view.origin:
+        view.origin = list(at(*view.origin))
+    for r in view.reliefs:
+        r.scale *= grow(r.x, r.y)
+        r.x, r.y = at(r.x, r.y)
+    view.touch = [[kind, r * grow(xy[0], xy[1]), [c for i in range(0, len(xy), 2) for c in at(xy[i], xy[i + 1])]]
+                  for kind, r, xy in view.touch if len(xy) >= 2]
+    for c in children:
+        c.marker = marks(c.marker)
 
 
 # ----------------------------------------------------------------------------- mending lines

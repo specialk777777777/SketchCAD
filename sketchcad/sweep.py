@@ -163,13 +163,13 @@ def _enclosed(stroke: np.ndarray) -> np.ndarray | None:
     return c
 
 
-def path_lines(view, gray: np.ndarray) -> tuple[np.ndarray, bool, list[np.ndarray] | None]:
+def path_lines(view, gray: np.ndarray, reading=None) -> tuple[np.ndarray, bool, list[np.ndarray] | None]:
     """(centre line, closed, rails) in full-image pixel coords. A path drawn as one line is its own
     centre line (rails None). Drawn as two lines (two rails: the inside and outside of a band, the
     two edges of a shank), the centre line runs halfway between them and the rails are returned."""
     from .silhouette import close_ink, view_ink
-    ink, f = view_ink(view, gray)
-    ink = close_ink(view, ink)
+    ink, f = view_ink(view, gray, reading)
+    ink = close_ink(view, ink, reading)
     lines = trace_lines(ink)
     if len(lines) == 1:
         pts, closed = lines[0]

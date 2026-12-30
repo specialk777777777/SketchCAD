@@ -62,9 +62,28 @@ def work_scale(shape) -> float:
     return min(1.0, MAX_WORK_PX / max(shape))
 
 
+_INK_CACHE: dict[tuple, tuple] = {}
+
+
 def view_ink(view: View, gray: np.ndarray, reading: Reading | None = None) -> tuple[np.ndarray, float]:
     """Ink mask at working resolution, cropped, with the user's touch-ups. Returns (ink, scale factor
-    from full res). reading, if given, collects what the clean-up did."""
+    from full res). reading, if given, collects what the clean-up did. The ink before touch-ups is
+    remembered, so a brush stroke doesn't read the photo again."""
+    key = (view.image_path, view.threshold, view.cleanup, view.drop_colour,
+           tuple(view.crop) if view.crop else None, gray.shape, hash(gray[::7, ::7].tobytes()))
+    if key not in _INK_CACHE:
+        found = Reading()
+        ink, f = _read_ink(view, gray, found)
+        _INK_CACHE[key] = (ink, f, found.ruling)
+        if len(_INK_CACHE) > 24:
+            _INK_CACHE.pop(next(iter(_INK_CACHE)))
+    ink, f, ruling = _INK_CACHE[key]
+    if reading is not None:
+        reading.ruling = ruling
+    return cleanup.touch_ink(ink.copy(), view.touch, f), f
+
+
+def _read_ink(view: View, gray: np.ndarray, reading: Reading) -> tuple[np.ndarray, float]:
     if view.drop_colour:
         bgr = cv2.imread(view.image_path, cv2.IMREAD_COLOR)
         if bgr is not None and bgr.shape[:2] == gray.shape:
@@ -101,7 +120,7 @@ def view_ink(view: View, gray: np.ndarray, reading: Reading | None = None) -> tu
             ink[box if box else slice(None)] = got
         if sheet is not None:       # the paper's own edge (the fill beyond it is a guess) isn't a line
             ink[cv2.erode(sheet, np.ones((9, 9), np.uint8)) == 0] = 0
-    return cleanup.touch_ink(ink, view.touch, f), f
+    return ink, f
 
 
 def close_ink(view: View, ink: np.ndarray, reading: Reading | None = None) -> np.ndarray:
