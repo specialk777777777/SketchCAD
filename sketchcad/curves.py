@@ -17,7 +17,7 @@ The result is a list of 2D segments; geometry.py places them on a view's plane.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -109,6 +109,15 @@ def _decimate(piece: np.ndarray, max_pts: int) -> np.ndarray:
     return piece[idx]
 
 
+SMALL_P = 8.0     # mm: outlines with a smaller perimeter are fitted enlarged to this
+
+
+def _scaled(sg: "Segment", k: float) -> "Segment":
+    bs = replace(sg.bs, poles=sg.bs.poles * k) if sg.bs is not None else None
+    e = (*(x * k for x in sg.ellipse[:4]), sg.ellipse[4]) if sg.ellipse is not None else None
+    return Segment(sg.kind, sg.pts * k, bs, e)
+
+
 def fit_outline(pts: np.ndarray, mode: str = "corners", smoothing: int = 3,
                 corner_angle: float = 35.0, scale: float = 1.0, px_mm: float = 0.0,
                 snap: bool = True) -> list[Segment]:
@@ -122,6 +131,10 @@ def fit_outline(pts: np.ndarray, mode: str = "corners", smoothing: int = 3,
     if signed_area(pts) < 0:
         pts = pts[::-1]
     P = perimeter(pts)
+    if 0 < P < SMALL_P:      # tiny shapes: the mm-sized limits below would swallow their detail
+        k = SMALL_P / P
+        return [_scaled(sg, 1 / k) for sg in
+                fit_outline(pts * k * (1 + 1e-9), mode, smoothing, corner_angle, px_mm=px_mm * k, snap=snap)]
     n = int(np.clip(P / 0.04, 120, 720))          # ~0.04 mm spacing, bounded
     base = resample_closed(pts, n)
     sm = smooth_closed(base, sigma=0.6 + 1.2 * smoothing)
