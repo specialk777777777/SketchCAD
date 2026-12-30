@@ -32,7 +32,7 @@ class Issue:
 
 
 def check(project: Project) -> list[Issue]:
-    from .geometry import (GEOMETRY_KINDS, BuildError, _dim_intervals, _dims_with_details, geometry_views,
+    from .geometry import (GEOMETRY_KINDS, BuildError, _dim_intervals, _dims_with_details, _has_size, geometry_views,
                            prepare, view_mask)
     from .scaling import solve_axis
 
@@ -69,9 +69,10 @@ def check(project: Project) -> list[Issue]:
         issues.append(Issue("error", None, "No view is used for the model. Set a view's kind to "
                             "front, side, top or section."))
         return issues
-    if not any(_dims_with_details(project, v) for v in views):
-        issues.append(Issue("error", None, "There are no dimensions, so the model has no real size. "
-                            "Add at least one with the Dimension tool."))
+    if not any(_has_size(project, v) for v in views):
+        issues.append(Issue("error", None, "There are no dimensions, so the model has no real size. Draw a "
+                            "Scale line or add at least one dimension."))
+    base = project.base_view()
 
     # Which model axes are shown and dimensioned.
     shown: dict[str, int] = {"X": 0, "Y": 0, "Z": 0}
@@ -87,6 +88,9 @@ def check(project: Project) -> list[Issue]:
             extrude_normals.add(n)
         shown[r] += 1
         shown[u] += 1
+        if v.px_scale():
+            dimensioned[r] += 1
+            dimensioned[u] += 1
         for d in _dims_with_details(project, v):
             if d.orient in ("h", "d", "r"):
                 dimensioned[r] += 1
@@ -107,7 +111,14 @@ def check(project: Project) -> list[Issue]:
                    and v.effective_section_mode() not in ("sweep",)]
         placed = [v for v in sv if v.effective_section_mode() != "sweep"]
         where = f" in step '{st.name}'" if len(project.steps) > 1 else ""
-        if missing and len(missing) < len(placed):
+        if not any(_has_size(project, v) for v in sv) and base is not None and base not in sv:
+            issues.append(Issue("warning", None, f"No size is given{where}, so it uses the base drawing's "
+                                "scale. That's right only if it was drawn and scanned at the same scale. "
+                                "Otherwise draw a Scale line on it or add a dimension."))
+        if missing and base is not None and base.origin and base in sv:
+            issues.append(Issue("info", None, f"Lined up with the base drawing{where} by outline, without "
+                                f"an origin of their own: {', '.join(missing)}."))
+        elif missing and len(missing) < len(placed):
             issues.append(Issue("warning", None, f"Some drawings{where} have an origin and some don't "
                                 f"({', '.join(missing)}). Those are centred on their outline instead, so "
                                 "they can land in the wrong place. Mark the origin on each (Model ▸ Set "

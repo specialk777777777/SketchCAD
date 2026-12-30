@@ -15,6 +15,7 @@ VIEW_FRAMES = {
     "side": ("Y", "Z", "X"),    # right side view, looking along -X
     "top": ("X", "Y", "Z"),     # looking down along -Z
 }
+BASE_KINDS = ("front", "side", "top", "section")   # what can be the base drawing
 SECTION_PLANES = ("front", "side", "top")
 VIEW_KINDS = ("front", "side", "top", "section", "path", "detail", "reference")
 
@@ -204,6 +205,20 @@ class View:
     puff_side: str = "both"
     # Sections that revolve: how far round (degrees), centred on where the profile is drawn.
     revolve_angle: float = 360.0
+    # The drawing's own scale, for what its dimensions don't cover: mm per image pixel (0 = follow
+    # the base drawing). A scale line [x1, y1, x2, y2, mm] drawn over something of known size
+    # (a ruler or coin in the photo, a scale bar) sets it instead.
+    scale: float = 0.0
+    scale_line: Optional[list[float]] = None
+
+    def px_scale(self) -> float:
+        """mm per pixel from the scale line or typed scale; 0 if the drawing has neither."""
+        if self.scale_line:
+            x1, y1, x2, y2, mm = self.scale_line
+            length = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+            if length > 0 and mm > 0:
+                return mm / length
+        return max(0.0, self.scale)
 
     def effective_section_mode(self) -> str:
         if self.kind == "path":
@@ -260,6 +275,14 @@ class Settings:
     min_area_frac: float = 0.002   # ignore drawn blobs smaller than this fraction of the image
 
 
+@dataclass
+class Workspace:
+    """The project's drafting grid. Nothing here changes the model."""
+    grid: float = 0.0        # mm between main grid lines; 0 = picked from the base drawing's size
+    subdivisions: int = 5    # parts each grid square is divided into (1 = none)
+    item_size: float = 0.0   # mm, roughly: the size typed when the project was made (0 = not given)
+
+
 PRINT_ORIENTS = ("as drawn (top up)", "upside down", "front up (on its back)", "back up (on its face)",
                  "right side up", "left side up", "auto (largest flat side down)")
 
@@ -281,11 +304,19 @@ class Project:
     settings: Settings = field(default_factory=Settings)
     steps: list[Step] = field(default_factory=lambda: [Step()])
     print: PrintSettings = field(default_factory=PrintSettings)
+    # The base drawing (a view's id): its origin and scale are the reference for the others. A
+    # drawing without its own takes its scale and place from it. "" = none (older projects).
+    base: str = ""
+    workspace: Workspace = field(default_factory=Workspace)
     path: Optional[str] = None  # where the project file lives (not saved)
 
     # ---- lookups
     def view_by_id(self, vid: str | None) -> Optional[View]:
         return next((v for v in self.views if v.id == vid), None) if vid else None
+
+    def base_view(self) -> Optional[View]:
+        v = self.view_by_id(self.base)
+        return v if v is not None and v.kind in BASE_KINDS and v.use_in_model else None
 
     def step_of(self, v: View) -> Step:
         return next((s for s in self.steps if s.id == v.step), self.steps[0])
@@ -295,10 +326,12 @@ class Project:
 
     def children(self, v: View) -> list[View]:
         return [c for c in self.views if c.parent == v.id]
+
     def to_json(self) -> dict:
         base = os.path.dirname(os.path.abspath(self.path)) if self.path else None
         out = {"version": 3, "units": self.units, "settings": asdict(self.settings),
-               "steps": [asdict(s) for s in self.steps], "print": asdict(self.print), "views": []}
+               "steps": [asdict(s) for s in self.steps], "print": asdict(self.print),
+               "base": self.base, "workspace": asdict(self.workspace), "views": []}
         for v in self.views:
             d = asdict(v)
             if base:
@@ -358,5 +391,7 @@ class Project:
         steps = [Step(**{k: v for k, v in sd.items() if k in tknown}) for sd in data.get("steps", [])] or [Step()]
         pknown = set(PrintSettings.__dataclass_fields__)
         pset = PrintSettings(**{k: v for k, v in data.get("print", {}).items() if k in pknown})
-        return cls(views=views, units=data.get("units", "mm"), settings=settings, steps=steps, print=pset,
+        wknown = set(Workspace.__dataclass_fields__)
+        work = Workspace(**{k: v for k, v in data.get("workspace", {}).items() if k in wknown})
+        return cls(base=data.get("base", ""), workspace=work, views=views, units=data.get("units", "mm"), settings=settings, steps=steps, print=pset,
                    path=path)
