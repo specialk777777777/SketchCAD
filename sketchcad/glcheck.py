@@ -31,10 +31,16 @@ def prepare() -> None:
         return                                  # a real driver: both use the system's library
     path = ctypes.create_unicode_buffer(32768)
     k.GetModuleFileNameW(handle, path, len(path))
-    from OpenGL.platform import ctypesloader
-    load = ctypesloader.loadLibrary
-
-    def same_as_qt(kind, name, *a, **kw):
-        return load(kind, path.value if name == "opengl32" else name, *a, **kw)
-    ctypesloader.loadLibrary = same_as_qt
+    use_library(ctypes.WinDLL(path.value, ctypes.RTLD_GLOBAL))
     print("no graphics driver: drawing with", path.value)
+
+
+def use_library(lib) -> None:
+    """Make PyOpenGL call this copy of OpenGL. Importing OpenGL.platform already looks the usual
+    library up, so what it remembers of that is dropped and worked out again."""
+    from OpenGL import platform
+    p = platform.PLATFORM
+    for name in ("OpenGL", "WGL", "getExtensionProcedure", "GetCurrentContext", "CurrentContextIsValid"):
+        vars(p).pop(name, None)
+    p.GL = lib
+    p.install(vars(platform))
