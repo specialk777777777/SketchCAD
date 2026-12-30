@@ -42,7 +42,8 @@ drawings in one `.sketchcad` file; on the iPad it is ☰ ▸ *Save project*. Eit
   `12.5`, `2 cm` or `3/8 in`.
 - **Move**: drag the amber squares to adjust any marker.
 - **Drawings to model** makes a castable solid from two or three photos (or one sheet) in one go, as
-  described below. Tap an area in a drawing there to correct what it is.
+  described below. Tap an area in a drawing there to correct what it is. A phone
+  works a little coarser than an iPad or a computer; the drawings and settings are the same everywhere.
 - **Straighten**, **Erase**, **Draw line** and **Fill / hole** tidy up a messy photo without changing it.
 - **+ Stone** adds a gem with its setting; **Add lettering…** (under Depth map) puts text on a drawing in
   any of the device's fonts.

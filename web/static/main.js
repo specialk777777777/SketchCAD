@@ -692,7 +692,7 @@ async function runCast() {
   try {
     castRead = await ask("cast_read");
     renderRight();
-    info = await ask("castBuild");
+    info = await ask("castBuild", { most: Math.min(screen.width, screen.height) < 600 ? 150 : 0 });
     thinOn = false;
     st.hasModel = true;
     ensureViewer().show(info.positions, info.normals, null);

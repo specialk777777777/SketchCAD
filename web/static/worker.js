@@ -95,7 +95,7 @@ function built(r) {                         // adds the preview mesh to a build'
 }
 
 const SPECIAL = {
-  castBuild() { return built(json(bridge.cast_build((t) => postMessage({ type: "progress", text: t + "…" })))); },
+  castBuild(a) { return built(json(bridge.cast_build((t) => postMessage({ type: "progress", text: t + "…" }), a.most || 0))); },
   build(a) { return built(json(bridge.build((t) => postMessage({ type: "progress", text: t }), a.upto || ""))); },
   export(a) {
     const r = json(bridge.export(a.format, a.name, a.metal || "18k yellow gold", a.paper || "A4"));

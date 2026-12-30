@@ -935,10 +935,12 @@ def cast_mark(kind: str, x: float, y: float, what: str, depth: float = 0.0) -> d
     return state()
 
 
-def cast_build(progress) -> dict:
+def cast_build(progress, most: int = 0) -> dict:
+    """most: finest detail this device has the memory for (0 = as the project says)."""
     from sketchcad.pipeline import build as cast
     S.result = S.pmesh = None
-    b = S.cast = cast(S.project, S.reading, lambda t: progress(str(t)))
+    b = S.cast = cast(S.project, S.reading, lambda t: progress(str(t)),
+                      min(int(most) or 10 ** 6, S.project.parts.detail))
     rows = ([[level, t] for level, t in b.cast.notes if level != "ok"] + [["ask", t] for t in b.reading.questions]
             + [["warning", t] for t in b.reading.notes if "not visible" not in t] + [q for q in b.cast.notes if q[0] == "ok"])
     vol = float(b.cast.volume)
