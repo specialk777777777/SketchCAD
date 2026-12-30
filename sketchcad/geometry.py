@@ -1001,7 +1001,7 @@ def _code_version() -> str:
     if _CODE_VERSION is None:
         here = os.path.dirname(os.path.abspath(__file__))
         h = hashlib.sha1()
-        for fn in ("geometry.py", "curves.py", "silhouette.py", "scaling.py", "model.py", "sweep.py", "puff.py"):  # noqa: E501
+        for fn in ("geometry.py", "curves.py", "silhouette.py", "cleanup.py", "scaling.py", "model.py", "sweep.py", "puff.py"):  # noqa: E501
             with open(os.path.join(here, fn), "rb") as f:
                 h.update(f.read())
         _CODE_VERSION = h.hexdigest()[:12]
