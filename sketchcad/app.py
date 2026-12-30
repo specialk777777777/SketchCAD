@@ -1342,6 +1342,8 @@ class Preview3D(QWidget):
         mid.setHandleWidth(6)
         self.mid_split = mid
         try:
+            from . import glcheck
+            glcheck.prepare()
             import pyqtgraph.opengl as gl  # noqa: F401
             self._gl_mod = gl
             self.gl = _make_gl_view(gl, self)
