@@ -31,6 +31,7 @@ import cadquery as cq
 from .curves import Segment, fit_outline, resample_closed, signed_area
 from .model import Dimension, Project, Step, View
 from .scaling import AxisMap, solve_axis
+from .cleanup import Reading
 from .silhouette import Outline, filled_mask, outlines, symmetrize, view_ink
 
 AXIS_VEC = {"X": np.array([1.0, 0, 0]), "Y": np.array([0, 1.0, 0]), "Z": np.array([0, 0, 1.0])}
@@ -201,8 +202,13 @@ def _angle_ratio(angles, su: float | None, sv: float | None):
 _MASK_CACHE: dict[str, tuple] = {}
 
 
+# What a view's mask depends on; its dimensions, name and so on don't change it.
+_MASK_FIELDS = ("id", "image_path", "kind", "crop", "axis", "threshold", "close_gaps", "cleanup",
+                "drop_colour", "touch", "holes", "symmetry", "origin")
+
+
 def _mask_key(v: View, project: Project | None, extra: str = "") -> str:
-    parts = [asdict(v), _file_sig(v.image_path), extra]
+    parts = [{k: getattr(v, k) for k in _MASK_FIELDS}, _file_sig(v.image_path), extra]
     for d in _linked_details(project, v):
         parts += [asdict(d), _file_sig(d.image_path)]
     return hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()
@@ -215,18 +221,28 @@ def view_mask(v: View, gray: np.ndarray | None, project: Project | None = None, 
     checker, the canvas preview and the build all ask for the same masks."""
     key = _mask_key(v, project, f"both={keep_both_sides}")
     if key in _MASK_CACHE:
-        m, rev = _MASK_CACHE[key]
+        m, rev, _ = _MASK_CACHE[key]
         return m.copy(), rev
     if gray is None:
         gray = cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE)
-    out = _view_mask(v, gray, project, keep_both_sides)
-    _MASK_CACHE[key] = (out[0].copy(), out[1])
+    reading = Reading()
+    out = _view_mask(v, gray, project, keep_both_sides, reading)
+    _MASK_CACHE[key] = (out[0].copy(), out[1], reading)
     if len(_MASK_CACHE) > 48:
         _MASK_CACHE.pop(next(iter(_MASK_CACHE)))
     return out
 
 
-def _view_mask(v: View, gray: np.ndarray, project: Project | None, keep_both_sides: bool):
+def view_reading(v: View, project: Project | None = None) -> Reading:
+    """What the clean-up did on this view: joined breaks and so on (see cleanup.Reading), in the
+    working pixels of silhouette.view_ink."""
+    key = _mask_key(v, project, "both=False")
+    if key not in _MASK_CACHE:
+        view_mask(v, None, project)
+    return _MASK_CACHE[key][2]
+
+
+def _view_mask(v: View, gray: np.ndarray, project: Project | None, keep_both_sides: bool, reading: Reading):
     details = _linked_details(project, v)
 
     def splice(ink: np.ndarray, f: float) -> np.ndarray:
@@ -255,7 +271,7 @@ def _view_mask(v: View, gray: np.ndarray, project: Project | None, keep_both_sid
             ink = np.where(region > 0, warped, ink).astype(np.uint8)
         return ink
 
-    mask = filled_mask(v, gray, splice if details else None)
+    mask = filled_mask(v, gray, splice if details else None, reading)
     if v.symmetry != "none":
         mask = symmetrize(mask, v.symmetry, tuple(v.origin) if v.origin else None)
     rev = None
@@ -1053,7 +1069,7 @@ def _code_version() -> str:
     if _CODE_VERSION is None:
         here = os.path.dirname(os.path.abspath(__file__))
         h = hashlib.sha1()
-        for fn in ("geometry.py", "curves.py", "silhouette.py", "scaling.py", "model.py", "sweep.py", "puff.py"):  # noqa: E501
+        for fn in ("geometry.py", "curves.py", "silhouette.py", "cleanup.py", "scaling.py", "model.py", "sweep.py", "puff.py"):  # noqa: E501
             with open(os.path.join(here, fn), "rb") as f:
                 h.update(f.read())
         _CODE_VERSION = h.hexdigest()[:12]

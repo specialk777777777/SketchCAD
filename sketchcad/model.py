@@ -146,6 +146,13 @@ class View:
     # Outline extraction options.
     threshold: int = 0          # 0 = automatic (Otsu)
     close_gaps: int = 3         # px of gap in strokes to bridge
+    # Messy sketches (see cleanup.py): "auto" ignores smudges, shadows and paper ruling, merges lines
+    # gone over several times and joins breaks; "strong" reaches further; "off" reads the ink literally.
+    cleanup: str = "auto"
+    drop_colour: bool = False   # ignore coloured marks (notes in red, blue ruling): keep pencil and black
+    # Hand touch-ups on top of the photo, which itself stays as it is:
+    # [["erase" | "draw", radius, [x, y, x, y, ...]], ["flip", 0, [x, y]], ...] in image pixels
+    touch: list = field(default_factory=list)
     holes: bool = True          # even-odd fill: closed curves inside the outline become holes
     smooth: bool = True         # legacy flag from v0.1; fit="lines" replaces smooth=False
     fit: str = "corners"        # see FIT_MODES
@@ -372,6 +379,8 @@ class Project:
             dims = [Dimension(**{k: x for k, x in d.items() if k in dk}) for d in vd.pop("dimensions", [])]
             if data.get("version", 1) < 2 and not vd.get("smooth", True):
                 vd["fit"] = "lines"
+            # Projects from before the clean-up existed keep reading their drawings the way they did.
+            vd.setdefault("cleanup", "off")
             ip = vd["image_path"]
             if not os.path.isabs(ip):
                 vd["image_path"] = os.path.normpath(os.path.join(base, ip))

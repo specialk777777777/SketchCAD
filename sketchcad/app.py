@@ -14,7 +14,7 @@ import traceback
 import cv2
 import numpy as np
 from PySide6.QtCore import QObject, QPointF, QRectF, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QIcon, QImage, QKeySequence,
+from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QIcon, QImage, QImageReader, QKeySequence,
                            QPainterPath, QPen, QPixmap, QShortcut, QTransform)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGraphicsItem,
@@ -35,7 +35,8 @@ from . import petrel_qt as P
 from .assist import (GHOST_COLORS, PREFS, InlineSize, Magnifier, ProjectDialog, draw_grid, ghost_pixmap)
 from .layout import (accuracy_for, aligned_origin, compare, frames, ghost, grid_step, guides, shared_axes,
                      visible_grid)
-from .silhouette import outlines, view_ink
+from . import cleanup
+from .silhouette import outlines, view_ink, work_scale
 from .snapping import SnapEngine, to_grid
 
 DIM_COLOR = QColor(P.C["red"])
@@ -45,6 +46,9 @@ OUTLINE_COLOR = QColor(255, 140, 0)
 LINK_COLOR = QColor(150, 40, 200)
 ORIGIN_COLOR = QColor(0, 150, 150)
 RELIEF_COLOR = QColor(230, 40, 200)
+BRIDGE_COLOR = QColor(200, 0, 220)
+PAPER_COLOR = QColor(236, 240, 240, 225)
+BRUSH_TOOLS = ("erase", "draw", "flip")
 SCALE_COLOR = QColor(20, 110, 60)
 DIM_NAMES = {"h": "horizontal", "v": "vertical", "a": "aligned", "d": "diameter Ø",
              "r": "radius R", "ang": "angle"}
@@ -71,6 +75,14 @@ KIND_HELP = {
 def np_to_qimage(gray: np.ndarray) -> QImage:
     h, w = gray.shape
     return QImage(gray.data, w, h, w, QImage.Format_Grayscale8).copy()
+
+
+def load_pixmap(path: str) -> QPixmap:
+    """The picture the right way up: phone photos say which way they were held in their EXIF data,
+    and OpenCV (which reads the lines) follows it, so the screen has to as well."""
+    r = QImageReader(path)
+    r.setAutoTransform(True)
+    return QPixmap.fromImage(r.read())
 
 
 # ----------------------------------------------------------------------------- dialogs
@@ -244,6 +256,10 @@ class Canvas(QGraphicsView):
         self.image_item: QGraphicsPixmapItem | None = None
         self.outline_item: QGraphicsPixmapItem | None = None
         self.fit_items = []
+        self.reading_items = []
+        self._brush: list[QPointF] | None = None     # the Erase / Draw line stroke under way
+        self.erase_px = 14.0        # eraser radius on screen, so zooming in makes it finer
+        self.pen_w = 4.0            # the drawing's own line width, image pixels
         self.overlay_items = []
         self._drag_start: QPointF | None = None
         self._rubber = None
@@ -490,6 +506,8 @@ class Canvas(QGraphicsView):
         self.ghost_items = []
         self.overlay_items = []
         self.fit_items = []
+        self.reading_items = []
+        self._brush = None
         self.relief_items = []
         self.image_item = self.outline_item = None
         self._hover_items = []
@@ -506,7 +524,7 @@ class Canvas(QGraphicsView):
         self.view = view
         if view is None:
             return
-        pm = QPixmap(view.image_path)
+        pm = load_pixmap(view.image_path)
         if pm.isNull():
             sc.addText(f"Can't read {view.image_path}")
             return
@@ -564,6 +582,46 @@ class Canvas(QGraphicsView):
         img = QImage(rgba.data, w, h, w * 4, QImage.Format_RGBA8888).copy()
         self.outline_item = self.scene().addPixmap(QPixmap.fromImage(img))
         self.outline_item.setZValue(1)
+
+    def brush_radius(self) -> float:
+        """Radius of the Erase / Draw line brush in image pixels."""
+        if self.tool == "erase":
+            return self.screen_px(self.erase_px)
+        return max(0.75, self.pen_w / 2)
+
+    def _brush_item(self, kind: str, r: float, pts):
+        path = QPainterPath(pts[0])
+        for p in pts[1:]:
+            path.lineTo(p)
+        if len(pts) == 1:
+            path.lineTo(pts[0] + QPointF(0.01, 0))
+        pen = QPen(PAPER_COLOR if kind == "erase" else QColor(25, 25, 30), 2 * r, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        it = self.scene().addPath(path, pen)
+        it.setZValue(0.5)
+        return it
+
+    def set_reading(self, bridges, pen_w: float):
+        """Touch-ups as they look on the paper, and the breaks the clean-up joined (dashed violet)."""
+        for it in self.reading_items:
+            if it.scene() is self.scene():
+                self.scene().removeItem(it)
+        self.reading_items = []
+        if self.view is None or self.image_item is None:
+            return
+        self.pen_w = max(1.0, pen_w)
+        for kind, r, xy in self.view.touch:
+            if kind != "flip" and len(xy) >= 2:
+                self.reading_items.append(self._brush_item(
+                    kind, r, [QPointF(xy[i], xy[i + 1]) for i in range(0, len(xy) - 1, 2)]))
+        pen = QPen(BRIDGE_COLOR, 3, Qt.DotLine)
+        pen.setCosmetic(True)
+        for b in bridges:
+            path = QPainterPath(QPointF(*b[0]))
+            for p in b[1:]:
+                path.lineTo(QPointF(*p))
+            it = self.scene().addPath(path, pen)
+            it.setZValue(1.8)
+            self.reading_items.append(it)
 
     def redraw_overlays(self):
         sc = self.scene()
@@ -902,6 +960,10 @@ class Canvas(QGraphicsView):
             self.draw_reliefs()
             self.drawn.emit("relief", None)
             return
+        if self.tool == "erase" and mods & Qt.ShiftModifier and d:
+            self.erase_px = float(np.clip(self.erase_px * 1.15 ** (d / 120.0), 3, 120))
+            self._brush_hover(self._pt(e))
+            return
         if self.tool == "lineup" and mods & Qt.ShiftModifier and d and self.refs:
             self.drawn.emit("lineup_scale", 1.01 ** (-d / 120.0))
             return
@@ -921,7 +983,36 @@ class Canvas(QGraphicsView):
     def _pt(self, e):
         return self.mapToScene(e.position().toPoint())
 
+    def _brush_hover(self, p: QPointF):
+        self._clear_hover()
+        if self.image_item is None:
+            return
+        r = self.brush_radius()
+        pen = QPen(QColor(P.C["amber"]), 1.5)
+        pen.setCosmetic(True)
+        it = self.scene().addEllipse(p.x() - r, p.y() - r, 2 * r, 2 * r, pen)
+        it.setZValue(10)
+        self._hover_items.append(it)
+
+    def _end_brush(self):
+        """Hand the finished stroke over, thinned to points about a pixel off the drawn path."""
+        pts, self._brush = self._brush, None
+        self._clear_rubber()
+        xy = np.array([[p.x(), p.y()] for p in pts], np.float32)
+        if len(xy) > 2:
+            xy = cv2.approxPolyDP(xy.reshape(-1, 1, 2), max(0.3, self.screen_px(0.5)), False)[:, 0, :]
+        self.drawn.emit("touch", [self.tool, round(self.brush_radius(), 2),
+                                  [round(float(c), 1) for c in xy.ravel()]])
+
     def mousePressEvent(self, e):
+        if self.tool in BRUSH_TOOLS and e.button() == Qt.LeftButton and self.view and self.image_item:
+            p = self._pt(e)
+            if self.tool == "flip":
+                self.drawn.emit("touch", ["flip", 0, [round(p.x(), 1), round(p.y(), 1)]])
+            else:
+                self._brush = [p]
+                self._rubber = self._brush_item(self.tool, self.brush_radius(), self._brush)
+            return
         if self.tool == "relief":
             if e.button() == Qt.LeftButton and self._relief_editable():
                 r = self.active_relief
@@ -1012,6 +1103,14 @@ class Canvas(QGraphicsView):
 
     def mouseMoveEvent(self, e):
         p = self._pt(e)
+        if self._brush is not None:
+            self._brush.append(p)
+            self._clear_rubber()
+            self._rubber = self._brush_item(self.tool, self.brush_radius(), self._brush)
+            self._brush_hover(p)
+            return
+        if self.tool in ("erase", "draw") and not e.buttons():
+            self._brush_hover(p)
         if self._ghost_drag is not None:
             d = p - self._ghost_drag
             by = QPointF(d.x() * self.lineup_axes[0], d.y() * self.lineup_axes[1])
@@ -1068,6 +1167,9 @@ class Canvas(QGraphicsView):
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if self._brush is not None and e.button() == Qt.LeftButton:
+            self._end_brush()
+            return
         if self._ghost_drag is not None and e.button() == Qt.LeftButton:
             d = self._pt(e) - self._ghost_drag
             self._ghost_drag = None
@@ -1930,6 +2032,10 @@ class MainWindow(QMainWindow):
                  "area a detail drawing enlarges, then pick the detail"),
                 ("detail_boundary", "Detail boundary", "Shift+0", "On a detail drawing: drag the circle around "
                  "the same area, so it lines up with its main view"),
+                ("erase", "Erase", "E", "Rub out stray lines, notes or smudges, so they aren't read. The photo itself "
+                 "isn't changed. Shift+wheel sets the size; zooming in makes it finer."),
+                ("draw", "Draw line", "B", "Draw in a missing line, or go over a faint one, at the drawing's own line width"),
+                ("flip", "Fill / hole", "H", "Click inside an area to switch it between solid and empty; click again to undo"),
                 ("relief", "Place depth map", "D", "Move the selected depth map: drag to move, Shift+wheel to "
                  "resize, Ctrl+wheel to turn (Ctrl+Shift = 5° steps)")):
             a = QAction(P.with_key(text, sc), self, checkable=True)
@@ -2437,6 +2543,24 @@ class MainWindow(QMainWindow):
         self.f_gaps.setToolTip("Bridge breaks in your lines up to this size so outlines close")
         for sp in (self.f_thresh, self.f_gaps):
             sp.valueChanged.connect(self.on_props)
+        self.f_cleanup = QComboBox()
+        self.f_cleanup.addItems(cleanup.CLEANUP_MODES)
+        self.f_cleanup.setToolTip("auto: ignores shadows, smudges, graph paper and the desk around the sheet, merges lines gone\n"
+                                  "over several times and joins breaks. strong: reaches across bigger breaks and looser\n"
+                                  "strokes. off: reads the ink exactly as it is (projects from before this option).")
+        self.f_cleanup.currentIndexChanged.connect(self.on_props)
+        self.f_colour = QCheckBox("Ignore coloured marks")
+        self.f_colour.setToolTip("Reads only pencil and black pen: write your notes and sizes in red or blue and they won't get in the way")
+        self.f_colour.toggled.connect(self.on_props)
+        self.f_reading = QLabel()
+        self.f_reading.setWordWrap(True)
+        self.f_reading.setObjectName("note")
+        self.b_clear_touch = QPushButton("Clear touch-ups")
+        self.b_clear_touch.setToolTip("Forget everything done on this drawing with Erase, Draw line and Fill / hole")
+        self.b_clear_touch.clicked.connect(lambda: (self._set_and_refresh(touch=[]), self._sync_touch()))
+        b_straight = QPushButton("Straighten photo…")
+        b_straight.setToolTip("Flatten a photo taken at an angle, using the corners of the paper")
+        b_straight.clicked.connect(self.straighten_photo)
         clear_crop = QPushButton("Clear crop")
         clear_crop.clicked.connect(lambda: self._set_and_refresh(crop=None))
         clear_axis = QPushButton("Clear axis")
@@ -2479,6 +2603,13 @@ class MainWindow(QMainWindow):
         f.addRow("Smoothing", self.f_smoothing)
         f.addRow(self.f_snap)
         f.addRow("Corner angle", self.f_corner)
+        f.addRow("Clean up", self.f_cleanup)
+        f.addRow(self.f_reading)
+        f.addRow(self.f_colour)
+        trow = QHBoxLayout()
+        trow.addWidget(b_straight)
+        trow.addWidget(self.b_clear_touch)
+        f.addRow(trow)
         f.addRow("Ink threshold", self.f_thresh)
         f.addRow("Close gaps", self.f_gaps)
         row = QHBoxLayout()
@@ -3363,7 +3494,7 @@ class MainWindow(QMainWindow):
             def add(v, parent_item):
                 nonlocal select
                 if v.image_path not in icons:
-                    pm = QPixmap(v.image_path)
+                    pm = load_pixmap(v.image_path)
                     icons[v.image_path] = QIcon(pm.scaled(48, 48, Qt.KeepAspectRatio, Qt.SmoothTransformation))
                 ci = QTreeWidgetItem([self._view_text(v)])
                 ci.setIcon(0, icons[v.image_path])
@@ -3640,7 +3771,7 @@ class MainWindow(QMainWindow):
         if v is None:
             return
         widgets = (self.f_name, self.f_kind, self.f_plane, self.f_use, self.f_flip_h, self.f_flip_v,
-                   self.f_holes, self.f_thresh, self.f_gaps, self.f_mode, self.f_station, self.f_follow,
+                   self.f_cleanup, self.f_colour, self.f_holes, self.f_thresh, self.f_gaps, self.f_mode, self.f_station, self.f_follow,
                    self.f_fit, self.f_smoothing, self.f_corner, self.f_step, self.f_snap, self.f_sym,
                    self.f_twist, self.f_taper, self.f_turns, self.f_rise, self.f_graph, self.f_puff,
                    self.f_width, self.f_rail_fit, self.f_puff_prof, self.f_puff_edge, self.f_puff_side, self.f_rev_angle)
@@ -3687,6 +3818,10 @@ class MainWindow(QMainWindow):
         self.f_fit.setCurrentText(v.fit if v.smooth else "lines")
         self.f_smoothing.setValue(v.smoothing)
         self.f_corner.setValue(int(v.corner_angle))
+        self.f_cleanup.setCurrentText(v.cleanup if v.cleanup in cleanup.CLEANUP_MODES else "auto")
+        self.f_colour.setChecked(v.drop_colour)
+        self.f_reading.setText("")
+        self._sync_touch()
         self.f_thresh.setValue(v.threshold)
         self.f_gaps.setValue(v.close_gaps)
         for wd in widgets:
@@ -3759,6 +3894,8 @@ class MainWindow(QMainWindow):
         v.puff_edge = self.f_puff_edge.value()
         v.puff_side = self.f_puff_side.currentText()
         v.revolve_angle = self.f_rev_angle.value()
+        v.cleanup = self.f_cleanup.currentText()
+        v.drop_colour = self.f_colour.isChecked()
         v.threshold = self.f_thresh.value()
         v.close_gaps = self.f_gaps.value()
         new_step = self.project.steps[self.f_step.currentIndex()] if self.f_step.currentIndex() >= 0 else None
@@ -3821,10 +3958,11 @@ class MainWindow(QMainWindow):
             self._update_origin_banner()
             return
         try:
-            from .geometry import view_mask
+            from .geometry import view_mask, view_reading
             import cv2 as _cv2
             gray = _cv2.imread(v.image_path, _cv2.IMREAD_GRAYSCALE)
             mask, _ = view_mask(v, gray, self.project)
+            self._show_reading(v, gray.shape, view_reading(v, self.project))
             ols = outlines(mask, self.project.settings.min_area_frac)
             n = len(ols)
             self.canvas.snap_points = self._snap_points(ols)
@@ -3845,10 +3983,19 @@ class MainWindow(QMainWindow):
             self.canvas.set_fit(fitted if self.show_fit.isChecked() else None)
             self.statusBar().showMessage(
                 f"{v.name or v.kind}: {n} closed shape(s) found." if n else
-                f"{v.name or v.kind}: no closed outline found. Try Crop, Close gaps or Ink threshold.", 6000)
+                f"{v.name or v.kind}: no closed outline found. Try Clean up: strong, Draw line (B) over the break, or Crop.", 6000)
         except Exception as ex:
             self.canvas.set_outline(None)
             self.statusBar().showMessage(f"Outline failed: {ex}")
+
+    def _show_reading(self, v: View, shape, reading):
+        f = work_scale(shape)
+        on = self.show_outline.isChecked()
+        self.canvas.set_reading([b / f for b in reading.bridges] if on else [], (reading.stroke or 4.0) / f)
+        text = reading.text()
+        self.f_reading.setText(f"Read: {text}." if text else "")
+        self.f_reading.setVisible(bool(text))
+        self._sync_touch()
 
     def _show_path(self, v: View):
         """A path drawing: the traced centre line (green), its start (red dot) and direction."""
@@ -3861,7 +4008,10 @@ class MainWindow(QMainWindow):
             self.canvas.set_fit(None)
             return
         try:
-            pts, closed, rails = path_lines(v, cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE))
+            gray = cv2.imread(v.image_path, cv2.IMREAD_GRAYSCALE)
+            reading = cleanup.Reading()
+            pts, closed, rails = path_lines(v, gray, reading)
+            self._show_reading(v, gray.shape, reading)
         except SweepError as ex:
             self.canvas.set_fit(None)
             self.statusBar().showMessage(f"{v.name or 'Path'}: {ex}", 8000)
@@ -3942,6 +4092,8 @@ class MainWindow(QMainWindow):
                 self._origin_queue.remove(v.id)
                 self._refresh_assist()
                 QTimer.singleShot(250, self._origin_advance)    # a moment to see where it landed
+        elif tool == "touch":
+            self._add_touch(v, data)
         elif tool == "scale":
             self._ask_scale(data)
         elif tool == "lineup":
@@ -3972,6 +4124,58 @@ class MainWindow(QMainWindow):
             if it:
                 it.setText(0, self._view_text(v))
             self.outline_timer.start()
+
+    def _add_touch(self, v: View, stroke):
+        if stroke[0] == "flip":          # a second click near the first takes it back
+            x, y = stroke[2]
+            tol = self.canvas.screen_px(12)
+            near = [t for t in v.touch if t[0] == "flip" and np.hypot(t[2][0] - x, t[2][1] - y) < tol]
+            if near:
+                self._set_and_refresh(touch=[t for t in v.touch if t not in near])
+                return
+        self._set_and_refresh(touch=v.touch + [stroke])
+        self._sync_touch()
+
+    def _sync_touch(self):
+        v = self.current
+        n = len(v.touch) if v else 0
+        self.b_clear_touch.setEnabled(n > 0)
+        self.b_clear_touch.setText(f"Clear touch-ups ({n})" if n else "Clear touch-ups")
+
+    def straighten_photo(self):
+        """Flatten a photo taken at an angle, from the corners of the paper."""
+        v = self.current
+        if not v:
+            return
+        img = cv2.imread(v.image_path, cv2.IMREAD_COLOR)
+        if img is None:
+            QMessageBox.warning(self, "Straighten photo", f"Can't read {v.image_path}")
+            return
+        from .straighten_ui import StraightenDialog
+        dlg = StraightenDialog(self, load_pixmap(v.image_path), cleanup.find_sheet(img))
+        if dlg.exec() == QDialog.Accepted:
+            self.apply_straighten(v, img, dlg.corners(), dlg.ratio())
+
+    def apply_straighten(self, v: View, img: np.ndarray, corners: np.ndarray, ratio: float = 0.0):
+        flat, M = cleanup.straighten(img, corners, ratio)
+        stem = os.path.splitext(v.image_path)[0]
+        out, n = f"{stem}_straight.png", 2
+        while os.path.exists(out):
+            out, n = f"{stem}_straight{n}.png", n + 1
+        try:
+            ok = cv2.imwrite(out, flat)
+        except cv2.error:
+            ok = False
+        if not ok:
+            QMessageBox.warning(self, "Straighten photo", f"Can't write {out}")
+            return
+        cleanup.move_marks(v, M, self.project.children(v))
+        v.image_path = out
+        self._mark_dirty()
+        self._refresh_tree()
+        self.select_view()
+        self.statusBar().showMessage(f"Straightened: saved as {os.path.basename(out)}. The original photo is untouched "
+                                     "(Undo goes back to it).", 8000)
 
     def _link_child(self, parent: View, tool: str, marker):
         want = "section" if tool == "section_line" else "detail"
