@@ -34,7 +34,7 @@ def self_test(project: str, shot: str) -> int:
     for _ in range(100):
         app.processEvents()
         time.sleep(0.02)
-    ok = w.shape is not None and w.grab().save(shot)
+    ok = w.shape is not None and w.preview.gl is not None and w.grab().save(shot)
     print("self test:", "built, picture saved" if ok else "FAILED", flush=True)
     return 0 if ok else 1
 

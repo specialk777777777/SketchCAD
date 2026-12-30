@@ -659,3 +659,5 @@ try {
   await take(await ask("new"));
 }
 document.body.dataset.ready = "1";
+
+if (new URLSearchParams(location.search).has("selftest")) import("./selftest.js");

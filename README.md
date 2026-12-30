@@ -18,7 +18,35 @@ Exports print-ready **3MF** and **STL** (straight to your slicer) and **STEP** (
 ![Coil, wave band, chain, open cuff, puffed leaf, hollow cup, two-rail band, horn: each from a few drawings](docs/shapes_demo.png)
 ![Two-rail sweep: a band drawn as its inside and outside circles, widened by width rails](docs/rails_demo.png)
 
-## Install (Fedora)
+## Get it
+
+**iPhone and iPad:** open **https://specialk777777777.github.io/SketchCAD/** in Safari, then Share ▸
+*Add to Home Screen*. There is nothing to install: the same CAD engine as the desktop app runs
+inside the page, and your drawings stay on the device. The first visit downloads about 60 MB; after
+that it also opens offline. It works in any current browser on a computer too.
+
+**Windows and Linux:** download from [Releases](https://github.com/specialk777777777/SketchCAD/releases/latest).
+- Windows: run `SketchCAD-…-Windows-Setup.exe`. It isn't signed with a paid certificate, so Windows
+  shows "Windows protected your PC" the first time: choose *More info*, *Run anyway*.
+- Linux: `chmod +x SketchCAD-…-Linux-x86_64.AppImage`, then run it. Needs glibc 2.39 or newer
+  (Fedora 40+, Ubuntu 24.04+).
+
+**Between devices:** on the desktop, *File ▸ Save as one file (for iPad)* puts the project and its
+drawings in one `.sketchcad` file; on the iPad it is ☰ ▸ *Save project*. Either version opens it.
+
+### On the iPad
+
+- One finger, Apple Pencil or mouse uses the chosen tool; **two fingers always pan and zoom**. A
+  magnifier shows the exact point under your finger and what it has snapped to.
+- **Dimension**: drag between two points, or tap a drawn line or circle. Sizes can be typed as
+  `12.5`, `2 cm` or `3/8 in`.
+- **Move**: drag the amber squares to adjust any marker.
+- The project is saved on the device as you work. iOS can clear a site's storage if you don't open it
+  for a long time, so keep what matters with ☰ ▸ *Save project*.
+- Very large models can run out of memory on a phone. The page then reloads with your project as it
+  was; build those on a computer.
+
+## Run from source (Fedora)
 
 ```bash
 sudo dnf install python3.13 git mesa-libGL mesa-libEGL
@@ -487,3 +515,13 @@ python examples/make_shapes.py examples/shapes        # coil, wave, chain, cuff,
 .venv/bin/pip install pytest
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
 ```
+
+**Browser version** (`web/`): `static/` is the touch interface, `py/bridge.py` what it asks of the
+`sketchcad` package, which runs in Pyodide. `python web/build.py` puts the site together in `web/dist`;
+`python -m http.server -d web/dist` serves it. `node web/test/engine.mjs` runs the Python tests in the
+browser's engine, `node web/test/ui.mjs` uses the interface (needs Playwright). Code meant for both
+versions can't import Qt, start processes or threads, or use a library that has no WebAssembly build.
+
+**Packages** (`packaging/`): `pyinstaller packaging/sketchcad.spec`. `.github/workflows/build.yml` tests and
+packages everything on every pull request, publishes the browser version from `main`, and makes a
+release from a tag such as `v1.2.0`.

@@ -18,3 +18,4 @@ PySide6_Essentials==6.12.1
 shiboken6==6.12.1
 pyqtgraph==0.14.0
 PyOpenGL==4.0.0
+colorama==0.4.6

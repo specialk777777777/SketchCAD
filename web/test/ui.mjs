@@ -1,23 +1,13 @@
 // Drives the built page (web/dist) the way a person would: open the example, build, dimension,
 // export, save, reload, open. Usage: node web/test/ui.mjs [chromium|webkit] [screenshot folder]
 import { createRequire } from "node:module";
-import http from "node:http";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { serve } from "./serve.mjs";
 const pw = createRequire(import.meta.url)("playwright");
 
 const [engine = "chromium", shots = ""] = process.argv.slice(2);
-const dist = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "dist");
-const TYPES = { html: "text/html", js: "text/javascript", mjs: "text/javascript", css: "text/css", wasm: "application/wasm", json: "application/json", png: "image/png" };
-const server = http.createServer((q, r) => {
-  const f = path.join(dist, decodeURIComponent(q.url.split("?")[0]).replace(/^\/$/, "/index.html"));
-  if (!f.startsWith(dist) || !fs.existsSync(f)) return r.writeHead(404).end();
-  r.writeHead(200, { "Content-Type": TYPES[f.split(".").pop()] || "application/octet-stream" });
-  fs.createReadStream(f).pipe(r);
-}).listen(0);
-await new Promise((r) => server.once("listening", r));
-const url = `http://localhost:${server.address().port}/`;
+const { url, dist, server } = await serve();
 
 let failed = 0;
 const check = (ok, what) => { console.log(ok ? "ok  " : "FAIL", what); if (!ok) failed++; };
