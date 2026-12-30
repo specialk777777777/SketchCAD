@@ -107,6 +107,7 @@ jobs:
 
   windows:
     runs-on: windows-2025
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
@@ -126,12 +127,25 @@ jobs:
           python examples/make_ring_example.py build/ring
           mkdir shots
           $setup = (Get-ChildItem build/release/*Setup.exe).FullName
-          Start-Process -Wait $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
+          $env:SKETCHCAD_LOG = "$PWD\build\app.log"
+          function Run($what, $exe, $arguments) {     # never waits for ever behind a message box
+            $p = Start-Process -PassThru $exe -ArgumentList $arguments
+            $null = $p.Handle
+            $done = $p.WaitForExit(360000)
+            if (Test-Path $env:SKETCHCAD_LOG) { Get-Content $env:SKETCHCAD_LOG; Remove-Item $env:SKETCHCAD_LOG -ErrorAction Ignore }
+            if (!$done) {
+              Get-Process | Where-Object MainWindowTitle | Format-Table Name, MainWindowTitle | Out-String | Write-Host
+              $p.Kill($true)
+              throw "$what never finished"
+            }
+            if ($p.ExitCode) { throw "$what failed ($($p.ExitCode))" }
+            Write-Host "$what finished"
+          }
+          Run 'installer' $setup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
           $app = "$env:LOCALAPPDATA\Programs\SketchCAD\SketchCAD.exe"
-          $p = Start-Process -Wait -PassThru $app -ArgumentList 'build','build/ring/ring.sketchcad.json','-o','build/ring.3mf','-o','build/ring.step'
-          if ($p.ExitCode -or !(Test-Path build/ring.3mf) -or !(Test-Path build/ring.step)) { throw "command line build failed ($($p.ExitCode))" }
-          $p = Start-Process -Wait -PassThru $app -ArgumentList '--self-test','build/ring/ring.sketchcad.json','shots/windows.png'
-          if ($p.ExitCode) { throw "self test failed ($($p.ExitCode))" }
+          Run 'command line build' $app @('build', 'build/ring/ring.sketchcad.json', '-o', 'build/ring.3mf', '-o', 'build/ring.step')
+          if (!(Test-Path build/ring.3mf) -or !(Test-Path build/ring.step)) { throw "the command line build wrote nothing" }
+          Run 'self test' $app @('--self-test', 'build/ring/ring.sketchcad.json', 'shots/windows.png')
       - uses: actions/upload-artifact@v7
         with: { name: app-windows, path: build/release }
       - if: always()
