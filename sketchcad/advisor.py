@@ -60,7 +60,7 @@ def check(project: Project) -> list[Issue]:
             elif r.enabled and not r.applied:
                 issues.append(Issue("info", name, f"{rn} isn't applied yet, so the build leaves it out. "
                                     "Press Apply once it's in place."))
-            elif r.enabled and r.height == 0 and r.offset == 0:
+            elif r.enabled and r.height == 0 and r.offset == 0 and r.pierce == 0:
                 issues.append(Issue("info", name, f"{rn} has zero height and offset, so it changes nothing."))
         if v.kind == "section" and v.section_mode == "loft" and not v.parent:
             issues.append(Issue("info", name, f"Loft station is typed in ({v.station:g}). Drawing a section "

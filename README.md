@@ -392,6 +392,51 @@ drawn shapes change the model:
 - *Invert* plus *Cut through below* 0.5 cuts them right through (openwork);
 - *Wrap* puts them around a band.
 
+### Stones and settings
+
+**Steps ▸ Add a stone…** (Ctrl+Shift+G) adds a gemstone in its setting from sizes alone, no drawing
+needed. It is a step like any other: it cuts the stone's seat out of the model and adds the metal.
+
+![A six-prong centre stone and flush side stones on the example ring](docs/stones_demo.png)
+
+- **Cuts**: round, oval, princess, emerald, cushion, pear, marquise, cabochon, in any size, with the
+  weight in carats for the gem you pick.
+- **Settings**: *prong* (wires in an open basket with two rails), *bezel* (a wall all round),
+  *flush* (sunk level with the metal) and *beads* (sunk, held by small beads, as in pavé). Wire and
+  wall suit the stone's size unless you type your own.
+- **Stand it on the model's surface** finds the metal under the stone and sets the height. *Angle
+  round the ring* puts it at any o'clock. The step's *Repeat* does the rest: around Y for an
+  eternity band, along a path for a row, mirror X for a pair.
+- The build warns when a seat goes through to the inside or hangs over the edge of the metal.
+- Stones show in the 3D view and in shared 3D views, and are never in the print file or STEP.
+
+Prongs and bezels come out straight, ready to be bent or pushed over the stone by the setter.
+
+### Lettering
+
+**Add lettering…** in the *Depth maps* box puts a line of text on a front, side or top view in any font
+on your computer: raised, engraved or cut through, straight onto the view, round a band, or inside
+it (reading the right way from within). It becomes a depth map, so *Move again* lets you drag it.
+
+### Compare the model with the drawings
+
+**Model ▸ Compare model with drawings** (Ctrl+M) lays each step's finished body back over every front, side
+and top drawing: green where they agree, red where you drew material the model lacks, blue where
+the model has extra, with the worst difference in mm and where it is. Steps are the overlap of
+their drawings, so this shows which drawing lost out where two of them disagree. It compares each
+step before rounding, hollowing and depth maps.
+
+### Drawing sheets and shared 3D views
+
+- **Print ▸ Drawing sheet…** (Ctrl+D): front, top, right side and 3/4 views with hidden lines, overall sizes and
+  hole diameters. PDF and SVG are drawn to a standard scale on A4 to A2, Letter or Tabloid; DXF is
+  1:1 in mm. Depth maps aren't drawn.
+- **Print ▸ Share 3D view…** (Ctrl+Shift+E): one file to send to someone. *Web page* opens in any modern browser,
+  offline, with touch. *USDZ* is Apple's format for 3D and AR on an iPhone or iPad. *GLB* is for
+  Android, Windows and Blender.
+- **Print ▸ Export STEP with depth maps…** writes the relief as flat facets (thinned to about 20,000; it
+  tells you how closely). The normal STEP export keeps smooth surfaces and leaves depth maps out.
+
 ### Printing
 
 - **Print check** (Print menu or toolbar) looks at the model the way the printer will: whether
@@ -409,6 +454,9 @@ drawn shapes change the model:
   - **Shrinkage**: scales the print up by that % so it comes out true size after casting;
   - **Minimum wall** for the print check (casting usually needs 0.5 to 0.8 mm);
   - **Slicer file**: 3MF (carries its units, so nothing arrives 25.4× too big or small) or STL;
+  - **Printer X, Y, Z**: a part bigger than this is cut into pieces that fit, with holes for
+    **alignment pegs** across each cut; pieces and pegs are separate objects in the 3MF;
+  - **Casting sprue**: a rod of that thickness under the lowest point;
   - the part is put on the plate (lowest point at height 0), centred.
 - 3MF and STL files are one clean, closed mesh, depth-map relief included; slivers left where two
   surfaces just touch are dropped. The mesh follows the true surface within the **STL accuracy**
@@ -479,7 +527,7 @@ If you drew a view mirrored (e.g. a left side view), tick **Mirror left/right**.
 - **STEP** holds the exact surfaces (planes, cylinders, NURBS), with no triangles at all: use it
   for MatrixGold, Rhino, Fusion and the like, or for any further CAD work.
 - **3MF / STL** are cut into triangles within the **STL accuracy** in Model settings (0.01 mm by
-  default, measured in mm everywhere: earlier versions let curved faces come out up to ten times
+  default; a little more on models over about 200 mm, in step with their size; measured in mm everywhere: earlier versions let curved faces come out up to ten times
   coarser than that), which is finer than casting resin or wax printers resolve. Lower the
   accuracy value for an even finer mesh (bigger file).
 
@@ -487,7 +535,9 @@ If you drew a view mirrored (e.g. a left side view), tick **Mirror left/right**.
 
 ```bash
 python -m sketchcad build myring.sketchcad.json -o ring.3mf -o ring.step --check
+python -m sketchcad build myring.sketchcad.json -o sheet.pdf -o view.html --match   # sheet, 3D view, comparison
 python examples/make_ring_example.py examples/ring   # generate the demo drawings above
+python examples/make_stone_ring.py examples/stones     # the ring with stones set in it
 python examples/make_sweeps.py examples/sweeps        # the sweep and repeat examples
 python examples/make_shapes.py examples/shapes        # coil, wave, chain, cuff, leaf, cup, two-rail band, horn
 ```
