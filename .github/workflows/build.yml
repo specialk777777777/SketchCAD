@@ -1,0 +1,177 @@
+# Tests everything, packages the Linux and Windows apps and the browser version (iPad, iPhone).
+# On main the browser version is published to GitHub Pages; a tag like v1.2.0 also makes a release.
+name: Build
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+env:
+  VERSION: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'dev' }}
+
+jobs:
+  tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.13", cache: pip }
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libegl1 libgl1 libxkbcommon0 libdbus-1-3
+      - run: pip install -q -r requirements.txt pytest trimesh
+      - run: python -m pytest -q
+        env: { QT_QPA_PLATFORM: offscreen }
+
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.13" }
+      - uses: actions/setup-node@v7
+        with: { node-version: 24 }
+      - uses: actions/cache@v6
+        with:
+          path: web/.cache
+          key: engine-${{ hashFiles('web/engine.lock.json') }}
+      - run: pip install -q numpy==2.5.5 opencv-python-headless==5.1.0.95
+      - run: python web/build.py
+      - name: The Python tests, in the browser's engine
+        run: node web/test/engine.mjs
+      - uses: actions/upload-artifact@v7
+        with: { name: web, path: web/dist }
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v5
+        with: { path: web/dist }
+
+  safari:
+    needs: web
+    runs-on: macos-26   # Apple silicon, like the iPads; Safari on an Intel Mac doesn't finish a build in time
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24 }
+      - uses: actions/download-artifact@v8
+        with: { name: web, path: web/dist }
+      - run: |
+          mkdir shots
+          npm install --no-save --no-package-lock playwright@1
+          npx playwright install webkit
+      - name: Use the whole interface in WebKit
+        run: node web/test/ui.mjs webkit shots
+      - name: Safari on a simulated iPad and iPhone
+        if: always()
+        run: node web/test/ios.mjs shots
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: shots-safari, path: shots }
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.13", cache: pip, cache-dependency-path: packaging/requirements.txt }
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libegl1 libgl1 libopengl0 libxkbcommon-x11-0 libdbus-1-3 libxcb-cursor0 \
+            libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xinerama0 libxcb-xkb1 libxcb-shape0
+          pip install -q --no-deps -r packaging/requirements.txt
+          pip install -q pyinstaller==6.22.3
+      - run: pyinstaller -y --distpath build/out --workpath build/work packaging/sketchcad.spec
+      - name: Make the AppImage
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          gh release download 1.9.1 -R AppImage/appimagetool -p appimagetool-x86_64.AppImage -D build
+          chmod +x build/appimagetool-x86_64.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 packaging/make_appimage.sh "$VERSION" build/appimagetool-x86_64.AppImage
+      - name: Try the AppImage
+        env: { APPIMAGE_EXTRACT_AND_RUN: 1, LIBGL_ALWAYS_SOFTWARE: 1 }
+        run: |
+          python examples/make_ring_example.py build/ring
+          app=$(ls build/release/*.AppImage)
+          "$app" build build/ring/ring.sketchcad.json -o build/ring.3mf -o build/ring.step
+          test -s build/ring.3mf && test -s build/ring.step
+          mkdir shots
+          xvfb-run -a -s "-screen 0 1600x1000x24" "$app" --self-test build/ring/ring.sketchcad.json shots/linux.png
+      - uses: actions/upload-artifact@v7
+        with: { name: app-linux, path: build/release }
+      - uses: actions/upload-artifact@v7
+        with: { name: shots-linux, path: shots }
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with: { python-version: "3.13", cache: pip, cache-dependency-path: packaging/requirements.txt }
+      - run: |
+          pip install -q --no-deps -r packaging/requirements.txt
+          pip install -q pyinstaller==6.22.3
+      - run: pyinstaller -y --distpath build/out --workpath build/work packaging/sketchcad.spec
+      - name: Make the installer
+        run: |
+          choco install innosetup --no-progress -y
+          $v = if ($env:VERSION -eq 'dev') { '0.0.0' } else { $env:VERSION.TrimStart('v') }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q "/DVersion=$v" packaging\installer.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install it and try the installed app
+        run: |
+          python examples/make_ring_example.py build/ring
+          mkdir shots
+          $setup = (Get-ChildItem build/release/*Setup.exe).FullName
+          $env:SKETCHCAD_LOG = "$PWD\build\app.log"
+          function Run($what, $exe, $arguments) {     # never waits for ever behind a message box
+            $p = Start-Process -PassThru $exe -ArgumentList $arguments
+            $null = $p.Handle
+            $done = $p.WaitForExit(360000)
+            if (Test-Path $env:SKETCHCAD_LOG) { Get-Content $env:SKETCHCAD_LOG; Remove-Item $env:SKETCHCAD_LOG -ErrorAction Ignore }
+            if (!$done) {
+              Get-Process | Where-Object MainWindowTitle | Format-Table Name, MainWindowTitle | Out-String | Write-Host
+              $p.Kill($true)
+              throw "$what never finished"
+            }
+            if ($p.ExitCode) { throw "$what failed ($($p.ExitCode))" }
+            Write-Host "$what finished"
+          }
+          Run 'installer' $setup @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+          $app = "$env:LOCALAPPDATA\Programs\SketchCAD\SketchCAD.exe"
+          Run 'command line build' $app @('build', 'build/ring/ring.sketchcad.json', '-o', 'build/ring.3mf', '-o', 'build/ring.step')
+          if (!(Test-Path build/ring.3mf) -or !(Test-Path build/ring.step)) { throw "the command line build wrote nothing" }
+          Run 'self test' $app @('--self-test', 'build/ring/ring.sketchcad.json', 'shots/windows.png')
+      - uses: actions/upload-artifact@v7
+        with: { name: app-windows, path: build/release }
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with: { name: shots-windows, path: shots }
+
+  pages:
+    if: github.ref == 'refs/heads/main'
+    needs: [tests, web, safari]
+    runs-on: ubuntu-24.04
+    permissions: { pages: write, id-token: write }
+    environment: { name: github-pages, url: "${{ steps.deploy.outputs.page_url }}" }
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@v5
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [tests, web, safari, linux, windows]
+    runs-on: ubuntu-24.04
+    permissions: { contents: write }
+    steps:
+      - uses: actions/download-artifact@v8
+        with: { pattern: app-*, path: out, merge-multiple: true }
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          cd out && sha256sum * > SHA256SUMS.txt && cd ..
+          gh release view "$VERSION" -R "$GITHUB_REPOSITORY" || gh release create "$VERSION" -R "$GITHUB_REPOSITORY" --verify-tag --title "SketchCAD ${VERSION#v}" --generate-notes
+          gh release upload "$VERSION" -R "$GITHUB_REPOSITORY" --clobber out/*

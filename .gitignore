@@ -9,3 +9,10 @@ examples/ring/
 examples/tapered/
 examples/signet/
 examples/filigree/
+
+# Built files
+web/dist/
+web/.cache/
+build/
+dist/
+node_modules/

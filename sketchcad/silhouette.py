@@ -4,6 +4,9 @@ Pipeline: grayscale -> ink mask (Otsu or fixed threshold) -> bridge small gaps -
 label the paper regions enclosed by strokes -> fill by even-odd nesting
 (outer outline is solid, a closed curve inside it is a hole, a curve inside that is solid again)
 -> contours in pixel coordinates.
+
+With View.cleanup "auto" or "strong" the ink mask and the gap bridging come from cleanup.py, which
+copes with messy sketches; "off" is the plain pipeline above, as older projects were made with.
 """
 from __future__ import annotations
 
@@ -12,6 +15,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
+from . import cleanup
+from .cleanup import Reading
 from .model import View
 
 
@@ -57,43 +62,108 @@ def work_scale(shape) -> float:
     return min(1.0, MAX_WORK_PX / max(shape))
 
 
-def view_ink(view: View, gray: np.ndarray) -> tuple[np.ndarray, float]:
-    """Ink mask at working resolution, cropped. Returns (ink, scale factor from full res)."""
+_INK_CACHE: dict[tuple, tuple] = {}
+
+
+def view_ink(view: View, gray: np.ndarray, reading: Reading | None = None) -> tuple[np.ndarray, float]:
+    """Ink mask at working resolution, cropped, with the user's touch-ups. Returns (ink, scale factor
+    from full res). reading, if given, collects what the clean-up did. The ink before touch-ups is
+    remembered, so a brush stroke doesn't read the photo again."""
+    key = (view.image_path, view.threshold, view.cleanup, view.drop_colour,
+           tuple(view.crop) if view.crop else None, gray.shape, hash(gray[::7, ::7].tobytes()))
+    if key not in _INK_CACHE:
+        found = Reading()
+        ink, f = _read_ink(view, gray, found)
+        _INK_CACHE[key] = (ink, f, found.ruling)
+        if len(_INK_CACHE) > 24:
+            _INK_CACHE.pop(next(iter(_INK_CACHE)))
+    ink, f, ruling = _INK_CACHE[key]
+    if reading is not None:
+        reading.ruling = ruling
+    return cleanup.touch_ink(ink.copy(), view.touch, f), f
+
+
+def _read_ink(view: View, gray: np.ndarray, reading: Reading) -> tuple[np.ndarray, float]:
+    if view.drop_colour:
+        bgr = cv2.imread(view.image_path, cv2.IMREAD_COLOR)
+        if bgr is not None and bgr.shape[:2] == gray.shape:
+            gray = cleanup.drop_colour(bgr, gray)
     f = work_scale(gray.shape)
     if f < 1.0:
         h0, w0 = gray.shape
         gray = cv2.resize(gray, (int(w0 * f), int(h0 * f)), interpolation=cv2.INTER_AREA)
-    ink = ink_mask(gray, view.threshold)
+    box = None
     if view.crop:
         x, y, w, h = [int(round(c * f)) for c in view.crop]
-        keep = np.zeros_like(ink)
-        keep[max(0, y):y + h, max(0, x):x + w] = 255
-        ink = cv2.bitwise_and(ink, keep)
+        box = (slice(max(0, y), max(0, y + h)), slice(max(0, x), max(0, x + w)))
+    if view.cleanup == "off" or view.threshold > 0:
+        ink = ink_mask(gray, view.threshold)
+        if box:
+            keep = np.zeros_like(ink)
+            keep[box] = 255
+            ink = cv2.bitwise_and(ink, keep)
+    else:
+        # Only the cropped part is looked at, so what lies outside can't sway the ink level.
+        sheet = None
+        if not box:                 # paper on a desk: only the paper counts
+            q = cleanup.sheet_in(view.image_path, gray)
+            if q is not None:
+                sheet = cleanup.sheet_mask(gray.shape, q)
+                x, y, w, h = cv2.boundingRect(sheet)
+                box = (slice(y, y + h), slice(x, x + w))
+                bare = int(np.median(gray[sheet > 0])) if sheet.any() else 255
+                gray = np.where(sheet > 0, gray, bare).astype(np.uint8)
+        part = gray[box] if box else gray
+        ink = np.zeros_like(gray)
+        if min(part.shape) >= 8:
+            got = cleanup.find_ink(part, reading, view.cleanup == "strong")
+            ink[box if box else slice(None)] = got
+        if sheet is not None:       # the paper's own edge (the fill beyond it is a guess) isn't a line
+            ink[cv2.erode(sheet, np.ones((9, 9), np.uint8)) == 0] = 0
     return ink, f
 
 
-def fill_ink(view: View, ink: np.ndarray, full_shape) -> np.ndarray:
-    """Close gaps and fill an ink mask; returns the filled mask at full resolution."""
+def close_ink(view: View, ink: np.ndarray, reading: Reading | None = None) -> np.ndarray:
+    """Bridge gaps: the fixed Close gaps distance everywhere, then the clean-up's own mending."""
     if view.close_gaps > 0:
         g = view.close_gaps
         ink = cv2.morphologyEx(ink, cv2.MORPH_CLOSE,
                                cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1, 2 * g + 1)))
-    m = fill_even_odd(ink, holes=view.holes)
+    return cleanup.mend(ink, view.cleanup, reading, path=view.kind == "path")
+
+
+def fill_ink(view: View, ink: np.ndarray, full_shape, reading: Reading | None = None) -> np.ndarray:
+    """Close gaps and fill an ink mask; returns the filled mask at full resolution."""
+    reading = reading if reading is not None else Reading()
+    ink = close_ink(view, ink, reading)
+    f = ink.shape[1] / full_shape[1]
+    flips = cleanup.flip_points(view.touch, f)
+    m = fill_even_odd(ink, holes=view.holes, centred=view.cleanup != "off", flips=flips)
+    if view.cleanup != "off":
+        m, dropped = cleanup.drop_small(m, flips, bridges=reading.bridges)
+        if reading is not None:
+            reading.ignored = dropped
+            # only joins that shape the outline are worth reporting, not those inside handwriting
+            edge = cv2.dilate(cv2.morphologyEx(m, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)), np.ones((7, 7), np.uint8))
+            h, w = m.shape
+            reading.bridges = [b for b in reading.bridges
+                               if edge[min(h - 1, max(0, int(b[len(b) // 2][1]))), min(w - 1, max(0, int(b[len(b) // 2][0])))]]
     if m.shape != tuple(full_shape):
         big = cv2.resize(m, (full_shape[1], full_shape[0]), interpolation=cv2.INTER_LINEAR)
         m = np.where(big > 127, 255, 0).astype(np.uint8)
     return m
 
 
-def filled_mask(view: View, gray: np.ndarray | None = None, splice=None) -> np.ndarray:
+def filled_mask(view: View, gray: np.ndarray | None = None, splice=None,
+                reading: Reading | None = None) -> np.ndarray:
     """Filled silhouette mask (uint8 0/255) for a view, in full-image coordinates.
     splice(ink, f) may replace parts of the ink (detail views) before filling."""
     if gray is None:
         gray = load_gray(view.image_path)
-    ink, f = view_ink(view, gray)
+    ink, f = view_ink(view, gray, reading)
     if splice is not None:
         ink = splice(ink, f)
-    return fill_ink(view, ink, gray.shape)
+    return fill_ink(view, ink, gray.shape, reading)
 
 
 def symmetrize(mask: np.ndarray, mode: str, centre: tuple[float, float] | None = None) -> np.ndarray:
@@ -121,7 +191,10 @@ def symmetrize(mask: np.ndarray, mode: str, centre: tuple[float, float] | None =
     return np.where(sd > 0, 255, 0).astype(np.uint8)
 
 
-def fill_even_odd(ink: np.ndarray, holes: bool = True) -> np.ndarray:
+def fill_even_odd(ink: np.ndarray, holes: bool = True, centred: bool = False, flips=()) -> np.ndarray:
+    """Fill the paper regions by nesting depth. centred: the edge runs along the middle of the line at
+    every point (see cleanup.fill_regions); otherwise solid parts grow by one typical half line width.
+    flips: points (x, y) whose region is switched between solid and empty."""
     h, w = ink.shape
     # Pad so the outside paper is one connected region touching the border.
     pad = cv2.copyMakeBorder(ink, 2, 2, 2, 2, cv2.BORDER_CONSTANT, value=0)
@@ -159,6 +232,9 @@ def fill_even_odd(ink: np.ndarray, holes: bool = True) -> np.ndarray:
                         nxt.append(pj)
         frontier = nxt
 
+    if centred or flips:
+        m = cleanup.fill_regions(pad, holes, depth, paper_lbl, [(x + 2, y + 2) for x, y in flips])
+        return m[2:2 + h, 2:2 + w]
     lut = np.zeros(n_paper, np.uint8)
     for pi, d in depth.items():
         if d > 0 and (d % 2 == 1 or not holes):

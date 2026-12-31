@@ -95,13 +95,54 @@ from .meshutil import weld  # noqa: E402  (kept here for older imports)
 
 def to_manifold(v: np.ndarray, f: np.ndarray):
     import manifold3d as m3
-    mesh = m3.Mesh(np.ascontiguousarray(v, np.float32), np.ascontiguousarray(f, np.uint32))
-    man = m3.Manifold(mesh)
-    if man.status() != m3.Error.NoError:
-        man = m3.Manifold(mesh.merge())
-    if man.status() != m3.Error.NoError:
-        raise ReliefError(f"The model mesh is not closed ({man.status()}); cannot merge the relief.")
+
+    def attempt(f, merge=False):
+        mesh = m3.Mesh(np.ascontiguousarray(v, np.float32), np.ascontiguousarray(f, np.uint32))
+        try:
+            man = m3.Manifold(mesh.merge() if merge else mesh)
+        except getattr(m3, "ManifoldError", ()) as ex:       # version 4 raises where 3 set a status
+            return None, str(ex)
+        ok = man.status() == m3.Error.NoError
+        return (man, "") if ok else (None, str(man.status()))
+    man, why = attempt(f)
+    if man is None:
+        man, why = attempt(f, merge=True)
+    if man is None:
+        man, _ = attempt(fill_cracks(v, f))
+    if man is None:
+        raise ReliefError(f"The model mesh is not closed ({why}); cannot merge the relief.")
     return man
+
+
+def fill_cracks(v: np.ndarray, f: np.ndarray) -> np.ndarray:
+    """Close hairline openings in a mesh: where three surfaces meet, the CAD kernel's triangles now
+    and then miss each other by a few microns. Only tiny loops are filled; a real hole stays open."""
+    e = np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]).astype(np.int64)
+    n = int(f.max()) + 1
+    one_sided = ~np.isin(e[:, 0] * n + e[:, 1], e[:, 1] * n + e[:, 0])
+    nxt: dict[int, list[int]] = {}
+    for a, b in e[one_sided].tolist():
+        nxt.setdefault(b, []).append(a)       # the filling triangles run along the edge the other way
+    size, new = float(np.linalg.norm(np.ptp(v, axis=0))), []
+    while nxt:
+        start = next(iter(nxt))
+        loop, at = [start], start
+        while at in nxt and len(loop) < 40:
+            to = nxt[at].pop()
+            if not nxt[at]:
+                del nxt[at]
+            if to in loop:                    # closed (perhaps after a tail, which then stays open)
+                loop = loop[loop.index(to):]
+                p = v[loop]
+                if len(loop) >= 3 and np.linalg.norm(np.ptp(p, axis=0)) < 0.01 * size:
+                    # Fan from the corner that gives the shortest cuts across the loop
+                    k = min(range(len(loop)), key=lambda i: float(np.linalg.norm(p - p[i], axis=1).sum()))
+                    loop = loop[k:] + loop[:k]
+                    new += [(loop[0], loop[i], loop[i + 1]) for i in range(1, len(loop) - 1)]
+                break
+            loop.append(to)
+            at = to
+    return np.concatenate([f, np.array(new, f.dtype)]) if new else f
 
 
 def from_manifold(man):
@@ -776,3 +817,100 @@ def write_stl(path: str, v: np.ndarray, f: np.ndarray) -> None:
         fh.write(b"SketchCAD relief mesh".ljust(80, b" "))
         fh.write(np.uint32(len(f)).tobytes())
         fh.write(rec.tobytes())
+
+
+def write_step_mesh(path: str, v: np.ndarray, f: np.ndarray, max_faces: int = 20000) -> tuple[int, float]:
+    """A STEP solid from a triangle mesh: flat facets, joined where they lie in one plane, so CAD
+    programs that can't read a mesh still get the depth maps. The mesh is thinned out first until
+    it has at most max_faces triangles (STEP needs about 1 KB per face). Returns (triangles, how
+    far the thinned surface may lie from the full one, mm)."""
+    import cadquery as cq
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeShapeOnMesh, BRepBuilderAPI_MakeSolid
+    from OCP.gp import gp_Pnt
+    from OCP.Poly import Poly_Triangle, Poly_Triangulation
+    from OCP.TopAbs import TopAbs_SHELL
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+    man = to_manifold(v, f)
+    size = float(np.linalg.norm(np.ptp(v, 0)))
+    tol, m = 0.0, man
+    while m.num_tri() > max_faces:
+        tol = size * 2e-5 if tol == 0 else tol * 1.5
+        if tol > 0.02 * size:
+            break
+        m = man.simplify(tol)
+    v2, f2 = from_manifold(m)
+    solids = []
+    for part in m.decompose():
+        pv, pf = from_manifold(part)
+        tri = Poly_Triangulation(len(pv), len(pf), False)
+        for i, p in enumerate(pv, 1):
+            tri.SetNode(i, gp_Pnt(*map(float, p)))
+        for i, t in enumerate(pf, 1):
+            tri.SetTriangle(i, Poly_Triangle(*(int(x) + 1 for x in t)))
+        mk = BRepBuilderAPI_MakeShapeOnMesh(tri)
+        mk.Build()
+        ex = TopExp_Explorer(mk.Shape(), TopAbs_SHELL)
+        if ex.More():
+            shell = TopoDS.Shell_s(ex.Current())
+        else:                                        # loose faces that already share their edges
+            from OCP.BRep import BRep_Builder
+            from OCP.TopAbs import TopAbs_FACE
+            from OCP.TopoDS import TopoDS_Shell
+            shell, bb = TopoDS_Shell(), BRep_Builder()
+            bb.MakeShell(shell)
+            ex = TopExp_Explorer(mk.Shape(), TopAbs_FACE)
+            while ex.More():
+                bb.Add(shell, ex.Current())
+                ex.Next()
+            shell.Closed(True)
+        solids.append(cq.Shape.cast(BRepBuilderAPI_MakeSolid(shell).Solid()))
+    shape = cq.Compound.makeCompound(solids) if len(solids) > 1 else solids[0]
+    cq.exporters.export(cq.Workplane().add(shape), path, exportType="STEP")
+    return len(f2), tol
+
+
+def stamp_png(mask: np.ndarray, path: str) -> str:
+    """Save a black / white mask (255 = the shape) as a depth map that only touches the shape:
+    white, with the same shape as its alpha channel. Cropped, edges smoothed. path gets a number
+    if the file exists. Returns the path written."""
+    import os
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        raise ReliefError("nothing to stamp: the image is empty")
+    m = cv2.copyMakeBorder(mask[ys.min():ys.max() + 1, xs.min():xs.max() + 1], 8, 8, 8, 8, cv2.BORDER_CONSTANT)
+    m = cv2.GaussianBlur(m, (0, 0), 1.0)             # a 1-2 px ramp: the relief's walls come out clean
+    base, ext = os.path.splitext(path)
+    k = 1
+    while os.path.exists(path):
+        k += 1
+        path = f"{base}{k}{ext}"
+    ok, data = cv2.imencode(".png", cv2.merge([m, m, m, m]))
+    with open(path, "wb") as fh:                     # not cv2.imwrite: it can't open every path on Windows
+        fh.write(data.tobytes())
+    return path
+
+
+LETTERING_STYLES = ("raised", "engraved", "cut through")
+
+
+def lettering(image_path: str, text: str, height_px: float, height_mm: float, depth: float, style: str,
+              mm_per_px: float, at, wrap_axis: str = "", across: bool = False, inside: bool = False) -> Relief:
+    """A depth map that puts a stamped line of text on a drawing. height_px: height of the capitals
+    in the image; height_mm: their real height; at: centre on the drawing (px). wrap_axis: a band's
+    axis ("X", "Y", "Z", "auto") to run the text round it; across: that axis runs left to right in
+    the drawing, so the text is turned to go round."""
+    r = Relief(image_path, x=float(at[0]), y=float(at[1]), scale=height_mm / height_px / mm_per_px, name=f"“{text}”",
+               blur=0.5, resolution=float(np.clip(height_mm / 60, 0.01, 0.05 if height_mm < 8 else height_mm / 60)))
+    if style == "raised":
+        r.height, r.offset = depth, 0.0
+    elif style == "engraved":
+        r.height, r.offset = 0.0, -depth
+    else:
+        r.height, r.offset, r.invert, r.pierce = 0.0, 0.0, True, 0.5
+    if wrap_axis:
+        r.mapping, r.wrap_axis = "wrap", wrap_axis
+        r.rotation = 90.0 if across else 0.0
+        r.from_back = inside
+    r.applied = True
+    return r

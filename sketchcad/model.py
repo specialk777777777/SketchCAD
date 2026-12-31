@@ -146,6 +146,13 @@ class View:
     # Outline extraction options.
     threshold: int = 0          # 0 = automatic (Otsu)
     close_gaps: int = 3         # px of gap in strokes to bridge
+    # Messy sketches (see cleanup.py): "auto" ignores smudges, shadows and paper ruling, merges lines
+    # gone over several times and joins breaks; "strong" reaches further; "off" reads the ink literally.
+    cleanup: str = "auto"
+    drop_colour: bool = False   # ignore coloured marks (notes in red, blue ruling): keep pencil and black
+    # Hand touch-ups on top of the photo, which itself stays as it is:
+    # [["erase" | "draw", radius, [x, y, x, y, ...]], ["flip", 0, [x, y]], ...] in image pixels
+    touch: list = field(default_factory=list)
     holes: bool = True          # even-odd fill: closed curves inside the outline become holes
     smooth: bool = True         # legacy flag from v0.1; fit="lines" replaces smooth=False
     fit: str = "corners"        # see FIT_MODES
@@ -228,6 +235,28 @@ class View:
         return VIEW_FRAMES.get(key)
 
 
+STONE_CUTS = ("round", "oval", "princess", "emerald", "cushion", "pear", "marquise", "cabochon")
+STONE_SETTINGS = ("prong", "bezel", "flush", "beads")
+
+
+@dataclass
+class Stone:
+    """A gemstone and its setting, made from sizes instead of drawings (see stones.py). The stone
+    faces +Z above the step's origin; the step's turn, move and repeat place it (and its copies)."""
+    cut: str = "round"          # see STONE_CUTS
+    length: float = 5.0         # mm along X (round: the diameter)
+    width: float = 5.0          # mm along Y (ignored for round and princess)
+    gem: str = "diamond"        # see stones.GEMS: colour and carat weight
+    setting: str = "prong"      # see STONE_SETTINGS
+    prongs: int = 4
+    wire: float = 0.0           # prong / bead thickness, mm (0 = from the stone's size)
+    wall: float = 0.0           # bezel wall, mm (0 = from the stone's size)
+    sit: bool = True            # find the model's surface under the stone and stand on it
+    lift: Optional[float] = None  # mm from that surface up to the girdle (None = what the setting needs)
+    clearance: float = 0.03     # mm of play round the stone
+    hole: float = 0.0           # mm: drill through behind the stone (light, cleaning, less metal)
+
+
 @dataclass
 class Step:
     """One step of the build. Its views make a body, which is added to, cut from or intersected
@@ -256,6 +285,8 @@ class Step:
     round_join: float = 0.0
     hollow: float = 0.0
     hollow_open: str = "top"
+    # A stone in its setting instead of drawings: its seat is cut and its setting added.
+    stone: Optional[Stone] = None
 
 
 @dataclass
@@ -288,6 +319,26 @@ class PrintSettings:
     min_wall: float = 0.6               # mm: the print check flags anything thinner
     format: str = "3mf"                 # file handed to the slicer: "3mf" or "stl"
     on_plate: bool = True               # move the part onto the build plate (lowest point z = 0)
+    # Printer's build volume, mm (x, y, z); 0 = don't care. A bigger part is cut into pieces that
+    # fit, with holes for `peg` mm alignment pegs across each cut (0 = plain cuts).
+    bed: list[float] = field(default_factory=lambda: [0.0, 0.0, 0.0])
+    peg: float = 5.0
+    # Casting sprue: a rod this thick (mm, 0 = none) and long, under the lowest point as printed.
+    sprue: float = 0.0
+    sprue_length: float = 10.0
+
+
+@dataclass
+class PartsSettings:
+    """Drawings to model in one go (parts.py, fuse.py, castable.py): what the user corrected."""
+    size: dict = field(default_factory=dict)        # overall mm per direction, {"x": 21.0}; missing = from the drawings
+    # What an enclosed area really is: [view id, x, y (picture pixels), "solid" | "hole" | "recess", depth mm]
+    marks: list = field(default_factory=list)
+    shapes: dict = field(default_factory=dict)      # part name -> fuse.SHAPES, where the automatic choice is wrong
+    blend: float = -1.0         # mm fillet where parts meet; -1 = 2 % of the size
+    min_wall: float = 0.8       # mm
+    thicken: bool = True        # grow anything thinner to min_wall
+    detail: int = 200           # samples along the longest side
 
 
 @dataclass
@@ -301,6 +352,7 @@ class Project:
     # drawing without its own takes its scale and place from it. "" = none (older projects).
     base: str = ""
     workspace: Workspace = field(default_factory=Workspace)
+    parts: PartsSettings = field(default_factory=PartsSettings)
     path: Optional[str] = None  # where the project file lives (not saved)
 
     # ---- lookups
@@ -324,7 +376,8 @@ class Project:
         base = os.path.dirname(os.path.abspath(self.path)) if self.path else None
         out = {"version": 3, "units": self.units, "settings": asdict(self.settings),
                "steps": [asdict(s) for s in self.steps], "print": asdict(self.print),
-               "base": self.base, "workspace": asdict(self.workspace), "views": []}
+               "base": self.base, "workspace": asdict(self.workspace),
+               "parts": asdict(self.parts), "views": []}
         for v in self.views:
             d = asdict(v)
             if base:
@@ -372,6 +425,8 @@ class Project:
             dims = [Dimension(**{k: x for k, x in d.items() if k in dk}) for d in vd.pop("dimensions", [])]
             if data.get("version", 1) < 2 and not vd.get("smooth", True):
                 vd["fit"] = "lines"
+            # Projects from before the clean-up existed keep reading their drawings the way they did.
+            vd.setdefault("cleanup", "off")
             ip = vd["image_path"]
             if not os.path.isabs(ip):
                 vd["image_path"] = os.path.normpath(os.path.join(base, ip))
@@ -380,9 +435,15 @@ class Project:
         settings = Settings(**{k: v for k, v in data.get("settings", {}).items() if k in sknown})
         tknown = set(Step.__dataclass_fields__)
         steps = [Step(**{k: v for k, v in sd.items() if k in tknown}) for sd in data.get("steps", [])] or [Step()]
+        gknown = set(Stone.__dataclass_fields__)
+        for st in steps:
+            if isinstance(st.stone, dict):
+                st.stone = Stone(**{k: v for k, v in st.stone.items() if k in gknown})
         pknown = set(PrintSettings.__dataclass_fields__)
         pset = PrintSettings(**{k: v for k, v in data.get("print", {}).items() if k in pknown})
         wknown = set(Workspace.__dataclass_fields__)
         work = Workspace(**{k: v for k, v in data.get("workspace", {}).items() if k in wknown})
-        return cls(base=data.get("base", ""), workspace=work, views=views, units=data.get("units", "mm"), settings=settings, steps=steps, print=pset,
+        qknown = set(PartsSettings.__dataclass_fields__)
+        parts = PartsSettings(**{k: v for k, v in data.get("parts", {}).items() if k in qknown})
+        return cls(parts=parts, base=data.get("base", ""), workspace=work, views=views, units=data.get("units", "mm"), settings=settings, steps=steps, print=pset,
                    path=path)

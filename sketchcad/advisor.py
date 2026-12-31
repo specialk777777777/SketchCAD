@@ -15,6 +15,7 @@ import cv2
 import numpy as np
 
 from .model import Project
+from .cleanup import sheet_in, tilted
 from .silhouette import load_gray, view_ink
 
 AXIS_NAME = {"X": "width (X)", "Y": "depth (Y)", "Z": "height (Z)"}
@@ -33,7 +34,7 @@ class Issue:
 
 def check(project: Project) -> list[Issue]:
     from .geometry import (GEOMETRY_KINDS, BuildError, _dim_intervals, _dims_with_details, _has_size, geometry_views,
-                           prepare, view_mask)
+                           prepare, view_mask, view_reading)
     from .scaling import solve_axis
 
     issues: list[Issue] = []
@@ -60,7 +61,7 @@ def check(project: Project) -> list[Issue]:
             elif r.enabled and not r.applied:
                 issues.append(Issue("info", name, f"{rn} isn't applied yet, so the build leaves it out. "
                                     "Press Apply once it's in place."))
-            elif r.enabled and r.height == 0 and r.offset == 0:
+            elif r.enabled and r.height == 0 and r.offset == 0 and r.pierce == 0:
                 issues.append(Issue("info", name, f"{rn} has zero height and offset, so it changes nothing."))
         if v.kind == "section" and v.section_mode == "loft" and not v.parent:
             issues.append(Issue("info", name, f"Loft station is typed in ({v.station:g}). Drawing a section "
@@ -200,6 +201,14 @@ def check(project: Project) -> list[Issue]:
             issues.append(Issue("error", name, "No closed outline found. Crop to the drawing, raise "
                                 "'Close gaps' if lines have breaks, or lower the ink threshold."))
             continue
+        reading = view_reading(v, project)
+        if reading.bridges:
+            n = len(reading.bridges)
+            issues.append(Issue("info", name, f"{n} break{'s' if n > 1 else ''} in the lines joined by guesswork "
+                                "(dotted violet on the drawing). Use Draw line or Erase where a guess is wrong."))
+        if v.cleanup != "off" and tilted(sheet_in(v.image_path, gray)):
+            issues.append(Issue("info", name, "The photo looks taken at an angle, which skews the shape. "
+                                "Use Straighten photo before you dimension it."))
         ink, f = view_ink(v, gray)
         if f < 1:
             ink = cv2.resize(ink, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST)

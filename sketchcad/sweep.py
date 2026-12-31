@@ -26,6 +26,7 @@ import cv2
 import numpy as np
 import cadquery as cq
 
+from .cleanup import skeleton
 from .curves import fair_fit, fit_outline, fit_params, eval_bspline, segments_to_polyline, signed_area
 
 
@@ -34,34 +35,6 @@ class SweepError(Exception):
 
 
 # ----------------------------------------------------------------------------- tracing
-def skeleton(mask: np.ndarray) -> np.ndarray:
-    """One-pixel-wide centre lines of a binary mask (Zhang-Suen thinning), bool."""
-    img = (mask > 0).astype(np.uint8)
-    img = np.pad(img, 1)
-    while True:
-        changed = False
-        for step in (0, 1):
-            P = img
-            p2, p3, p4 = P[:-2, 1:-1], P[:-2, 2:], P[1:-1, 2:]
-            p5, p6, p7 = P[2:, 2:], P[2:, 1:-1], P[2:, :-2]
-            p8, p9 = P[1:-1, :-2], P[:-2, :-2]
-            nb = [p2, p3, p4, p5, p6, p7, p8, p9]
-            B = sum(n.astype(np.int16) for n in nb)
-            seq = nb + [p2]
-            A = sum(((seq[i] == 0) & (seq[i + 1] == 1)).astype(np.int16) for i in range(8))
-            if step == 0:
-                c = (p2 * p4 * p6 == 0) & (p4 * p6 * p8 == 0)
-            else:
-                c = (p2 * p4 * p8 == 0) & (p2 * p6 * p8 == 0)
-            rm = (P[1:-1, 1:-1] == 1) & (B >= 2) & (B <= 6) & (A == 1) & c
-            if rm.any():
-                img[1:-1, 1:-1][rm] = 0
-                changed = True
-        if not changed:
-            break
-    return img[1:-1, 1:-1].astype(bool)
-
-
 _N8 = [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]
 
 
@@ -190,16 +163,13 @@ def _enclosed(stroke: np.ndarray) -> np.ndarray | None:
     return c
 
 
-def path_lines(view, gray: np.ndarray) -> tuple[np.ndarray, bool, list[np.ndarray] | None]:
+def path_lines(view, gray: np.ndarray, reading=None) -> tuple[np.ndarray, bool, list[np.ndarray] | None]:
     """(centre line, closed, rails) in full-image pixel coords. A path drawn as one line is its own
     centre line (rails None). Drawn as two lines (two rails: the inside and outside of a band, the
     two edges of a shank), the centre line runs halfway between them and the rails are returned."""
-    from .silhouette import view_ink
-    ink, f = view_ink(view, gray)
-    if view.close_gaps > 0:
-        g = view.close_gaps
-        ink = cv2.morphologyEx(ink, cv2.MORPH_CLOSE,
-                               cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * g + 1, 2 * g + 1)))
+    from .silhouette import close_ink, view_ink
+    ink, f = view_ink(view, gray, reading)
+    ink = close_ink(view, ink, reading)
     lines = trace_lines(ink)
     if len(lines) == 1:
         pts, closed = lines[0]

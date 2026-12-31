@@ -140,19 +140,27 @@ def write_stl(path: str, v: np.ndarray, f: np.ndarray, header: str = "SketchCAD"
 
 
 def write_3mf(path: str, v: np.ndarray, f: np.ndarray, name: str = "SketchCAD part") -> None:
+    write_3mf_parts(path, [(name, v, f)], name)
+
+
+def write_3mf_parts(path: str, parts: list, title: str = "SketchCAD part") -> None:
     """3MF (the slicers' own format): units are part of the file, so nothing gets imported
-    25.4 times too big or small, and the mesh is stored with shared vertices."""
+    25.4 times too big or small, and the mesh is stored with shared vertices. parts = (name, v, f),
+    each its own object, so a slicer can arrange them over several plates."""
     from xml.sax.saxutils import quoteattr
-    vs = "".join(f'<vertex x="{x:.5f}" y="{y:.5f}" z="{z:.5f}"/>' for x, y, z in np.asarray(v, float))
-    ts = "".join(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>' for a, b, c in np.asarray(f, np.int64))
+    objs = []
+    for i, (name, v, f) in enumerate(parts, 1):
+        vs = "".join(f'<vertex x="{x:.5f}" y="{y:.5f}" z="{z:.5f}"/>' for x, y, z in np.asarray(v, float))
+        ts = "".join(f'<triangle v1="{a}" v2="{b}" v3="{c}"/>' for a, b, c in np.asarray(f, np.int64))
+        objs.append(f'<object id="{i}" type="model" name={quoteattr(name)}><mesh><vertices>{vs}</vertices>'
+                    f'<triangles>{ts}</triangles></mesh></object>')
+    items = "".join(f'<item objectid="{i}"/>' for i in range(1, len(parts) + 1))
     model = ('<?xml version="1.0" encoding="UTF-8"?>\n'
              '<model unit="millimeter" xml:lang="en-US" '
              'xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">'
              '<metadata name="Application">SketchCAD</metadata>'
-             f'<metadata name="Title">{_xml(name)}</metadata>'
-             f'<resources><object id="1" type="model" name={quoteattr(name)}><mesh>'
-             f'<vertices>{vs}</vertices><triangles>{ts}</triangles>'
-             '</mesh></object></resources><build><item objectid="1"/></build></model>')
+             f'<metadata name="Title">{_xml(title)}</metadata>'
+             f'<resources>{"".join(objs)}</resources><build>{items}</build></model>')
     types = ('<?xml version="1.0" encoding="UTF-8"?>\n'
              '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
              '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
@@ -184,23 +192,47 @@ class PrintExport:
     orient: str
     scale: float
     notes: list[str]
+    pieces: int = 1
 
 
 def export_print(shape, relief_mesh, path: str, ps: PrintSettings, tolerance: float = 0.01,
                  name: str = "SketchCAD part", pm: PrintMesh | None = None) -> PrintExport:
     """Write a print-ready STL or 3MF: clean closed mesh, oriented, shrink-compensated, on the plate."""
     pm = pm or print_mesh(shape, relief_mesh, tolerance)
-    w, orient, k = placed(pm, ps)
-    if path.lower().endswith(".3mf"):
-        write_3mf(path, w, pm.f, name)
-    elif path.lower().endswith(".stl"):
-        write_stl(path, w, pm.f)
-    else:
+    if not path.lower().endswith((".3mf", ".stl")):
         raise ValueError("Print files are .3mf or .stl")
+    w, orient, k = placed(pm, ps)
+    f = pm.f
     notes = list(pm.notes)
+    if ps.sprue > 0 or any(b > 0 for b in ps.bed):
+        from .bigprint import add_sprue, arrange, split_for_bed
+        if not pm.closed:
+            notes.append("The mesh isn't a closed solid, so no sprue was added and it wasn't cut to fit the printer.")
+        else:
+            if ps.sprue > 0:
+                w, f = add_sprue(w, f, ps.sprue, ps.sprue_length)
+                if ps.on_plate:
+                    w = w - [0, 0, w[:, 2].min()]
+                notes.append(f"A {ps.sprue:g} mm sprue was added under the lowest point.")
+            parts, more = split_for_bed(w, f, ps.bed, ps.peg)
+            notes += more
+            if len(parts) > 1:
+                parts = arrange(parts)
+                if path.lower().endswith(".3mf"):
+                    write_3mf_parts(path, [(f"{name} {n}", a, b) for n, a, b in parts], name)
+                else:       # one STL with the pieces side by side
+                    off = np.cumsum([0] + [len(a) for _, a, _ in parts])
+                    write_stl(path, np.concatenate([a for _, a, _ in parts]),
+                              np.concatenate([b + o for (_, _, b), o in zip(parts, off)]))
+                return PrintExport(path, sum(len(b) for _, _, b in parts), tuple(float(x) for x in np.ptp(w, 0)),
+                                   pm.volume * k ** 3, orient, k, notes, len(parts))
+    if path.lower().endswith(".3mf"):
+        write_3mf(path, w, f, name)
+    else:
+        write_stl(path, w, f)
     if pm.removed:
         notes.append(f"Dropped {pm.removed} empty sliver(s) left where surfaces just touch.")
-    return PrintExport(path, len(pm.f), tuple(float(x) for x in np.ptp(w, 0)), pm.volume * k ** 3,
+    return PrintExport(path, len(f), tuple(float(x) for x in np.ptp(w, 0)), pm.volume * k ** 3,
                        orient, k, notes)
 
 

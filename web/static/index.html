@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SketchCAD</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="description" content="Turn hand-drawn views into a 3D model, in the browser.">
+<meta name="theme-color" content="#0b1516">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="SketchCAD">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" href="./icon-192.png">
+<link rel="apple-touch-icon" href="./icon-180.png">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body data-tab="drawing">
+<header>
+  <button id="menu" aria-label="Project menu">☰</button>
+  <h1>SKETCHCAD</h1>
+  <button id="undo" aria-label="Undo" disabled>↶</button>
+  <button id="redo" aria-label="Redo" disabled>↷</button>
+  <nav role="tablist">
+    <button data-tab="drawing" role="tab">Drawing</button>
+    <button data-tab="model" role="tab">3D model</button>
+  </nav>
+  <button id="build" class="primary" disabled>Build</button>
+</header>
+<aside id="left"></aside>
+<main>
+  <section id="drawing">
+    <canvas id="sketch"></canvas>
+    <div id="empty"></div>
+    <div id="bar"></div>
+    <div id="tools" role="toolbar" aria-label="Drawing tools"></div>
+  </section>
+  <section id="model">
+    <div id="view3d"></div>
+    <div id="viewbar"></div>
+    <div id="modelinfo"></div>
+  </section>
+  <p id="status" role="status"></p>
+</main>
+<aside id="right"></aside>
+<footer>
+  <button data-sheet="left">Drawings</button>
+  <button data-sheet="right">Settings</button>
+</footer>
+<div id="boot"><div><b>SKETCHCAD</b><p id="boottext">Starting</p><progress id="bootbar" max="1" value="0"></progress>
+<small>The first visit downloads the CAD engine (about 60 MB). After that it opens from this device, also offline.</small></div></div>
+<dialog id="dlg"></dialog>
+<input type="file" id="file" hidden>
+<script type="module" src="./main.js"></script>
+</body>
+</html>

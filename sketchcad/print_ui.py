@@ -85,6 +85,31 @@ class PrintDialog(QDialog):
         f.addRow("Slicer file", self.fmt)
         f.addRow(self.plate)
 
+        def mm(val, tip, zero=None):
+            sp = QDoubleSpinBox()
+            sp.setRange(0, 100000)
+            sp.setDecimals(1)
+            sp.setSuffix(" mm")
+            sp.setValue(val)
+            sp.setToolTip(tip)
+            if zero:
+                sp.setSpecialValueText(zero)
+            return sp
+        bed = QWidget()
+        hb = QHBoxLayout(bed)
+        hb.setContentsMargins(0, 0, 0, 0)
+        self.bed = [mm(b, "Your printer's build volume. A bigger part is cut into pieces that fit.", "any")
+                    for b in (list(ps.bed) + [0, 0, 0])[:3]]
+        for sp in self.bed:
+            hb.addWidget(sp)
+        self.peg = mm(ps.peg, "Holes across each cut and matching pegs, so the pieces line up when glued", "none")
+        self.sprue = mm(ps.sprue, "A casting sprue: a rod this thick under the lowest point as it stands on the plate", "none")
+        self.sprue_len = mm(ps.sprue_length, "How long the sprue is")
+        f.addRow("Printer X, Y, Z", bed)
+        f.addRow("Alignment pegs", self.peg)
+        f.addRow("Casting sprue", self.sprue)
+        f.addRow("Sprue length", self.sprue_len)
+
         row = QWidget()
         h = QHBoxLayout(row)
         h.setContentsMargins(0, 0, 0, 0)
@@ -134,6 +159,10 @@ class PrintDialog(QDialog):
         ps.min_wall = self.min_wall.value()
         ps.format = self.fmt.currentText()
         ps.on_plate = self.plate.isChecked()
+        ps.bed = [sp.value() for sp in self.bed]
+        ps.peg = self.peg.value()
+        ps.sprue = self.sprue.value()
+        ps.sprue_length = self.sprue_len.value()
         d = self.slicer.currentData()
         if d:
             save_slicer(d[0], list(d[1]))

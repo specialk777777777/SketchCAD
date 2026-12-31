@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SketchCAD
+Comment=Turn hand-drawn views into a 3D model
+Exec=SketchCAD %f
+Icon=sketchcad
+Terminal=false
+Categories=Graphics;Engineering;3DGraphics;

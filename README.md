@@ -18,7 +18,43 @@ Exports print-ready **3MF** and **STL** (straight to your slicer) and **STEP** (
 ![Coil, wave band, chain, open cuff, puffed leaf, hollow cup, two-rail band, horn: each from a few drawings](docs/shapes_demo.png)
 ![Two-rail sweep: a band drawn as its inside and outside circles, widened by width rails](docs/rails_demo.png)
 
-## Install (Fedora)
+## Get it
+
+**iPhone and iPad:** open **https://specialk777777777.github.io/SketchCAD/** in Safari, then Share ▸
+*Add to Home Screen*. There is nothing to install: the same CAD engine as the desktop app runs
+inside the page, and your drawings stay on the device. The first visit downloads about 60 MB; after
+that it also opens offline. It works in any current browser on a computer too.
+
+**Windows and Linux:** download from [Releases](https://github.com/specialk777777777/SketchCAD/releases/latest).
+- Windows: run `SketchCAD-…-Windows-Setup.exe`. It isn't signed with a paid certificate, so Windows
+  shows "Windows protected your PC" the first time: choose *More info*, *Run anyway*.
+- Linux: `chmod +x SketchCAD-…-Linux-x86_64.AppImage`, then run it. Needs glibc 2.39 or newer
+  (Fedora 40+, Ubuntu 24.04+).
+
+**Between devices:** on the desktop, *File ▸ Save as one file (for iPad)* puts the project and its
+drawings in one `.sketchcad` file; on the iPad it is ☰ ▸ *Save project*. Either version opens it.
+
+### On the iPad
+
+- One finger, Apple Pencil or mouse uses the chosen tool; **two fingers always pan and zoom**. A
+  magnifier shows the exact point under your finger and what it has snapped to.
+- **Dimension**: drag between two points, or tap a drawn line or circle. Sizes can be typed as
+  `12.5`, `2 cm` or `3/8 in`.
+- **Move**: drag the amber squares to adjust any marker.
+- **Drawings to model** makes a castable solid from two or three photos (or one sheet) in one go, as
+  described below. Tap an area in a drawing there to correct what it is. A phone
+  works a little coarser than an iPad or a computer; the drawings and settings are the same everywhere.
+- **Straighten**, **Erase**, **Draw line** and **Fill / hole** tidy up a messy photo without changing it.
+- **+ Stone** adds a gem with its setting; **Add lettering…** (under Depth map) puts text on a drawing in
+  any of the device's fonts.
+- After a build: compare the model with your drawings, make a drawing sheet with sizes, or share the 3D
+  view. The iPhone and iPad kind (USDZ) can also show the piece in your room through the camera.
+- The project is saved on the device as you work. iOS can clear a site's storage if you don't open it
+  for a long time, so keep what matters with ☰ ▸ *Save project*.
+- Very large models can run out of memory on a phone. The page then reloads with your project as it
+  was; build those on a computer.
+
+## Run from source (Fedora)
 
 ```bash
 sudo dnf install python3.13 git mesa-libGL mesa-libEGL
@@ -33,6 +69,37 @@ Needs Python 3.10 to 3.14: the CAD kernel (cadquery-ocp) has no builds for newer
 If your system `python3` is newer (Fedora 44+ ships 3.15), use `python3.13` as above.
 
 ## How to use it
+
+### Drawings to model: the quick way
+
+![Sketches on the left, the solids made from them on the right](docs/parts_demo.png)
+
+(Simulated hand drawings from `tools/fuse_pieces.py`; the number is the overlap with the true shape.)
+
+**Model > Drawings to model** (Ctrl+M) goes from sketches to a castable solid without steps or
+origins. Pick two or three photos, or one sheet with all the drawings on it. The program:
+
+1. works out which drawing is front, side and top;
+2. finds the parts (band, head, loop...) and matches each one across the drawings. The same colour
+   means the same part;
+3. shapes each part from what all the drawings show of it, including how the edges round over, and
+   melts the parts together with a small fillet;
+4. makes it castable: thickens walls under the minimum (0.8 mm unless you change it), fills closed
+   hollows, warns about loose pieces and heavy spots, and suggests where the sprue goes.
+
+Click an area in a drawing to say what it is: solid, a hole right through, or a recess of a certain
+depth. Type an overall size on the right, or use dimensions you put on the drawings. Then **Export
+for casting** writes STL or 3MF. For exact CAD work (STEP, sections, sweeps, depth maps), use the
+steps below.
+
+What helps most when you draw, biggest effect first:
+
+- **Draw the line where two parts meet**, in every drawing that shows it. Without a line between
+  head and band the band can come out as wide as the head.
+- **Close your outlines.** Small gaps are repaired, but not always the right way.
+- **Steady lines matter more than exact proportions.** Drawings that disagree by 10% are fine.
+- **Draw the side view.** Its bottom end shows how the band rounds over. A top view helps too.
+- On one sheet, put the top view above the front and the side view next to it, with space between.
 
 ### Steps: build the model one sketch set at a time
 
@@ -108,7 +175,7 @@ The switches are at the bottom right and in the **View** menu.
 1. **Add images** (toolbar). One drawing per image works best. Files named `front`, `side`,
    `top` or `section` are labelled automatically; otherwise set **Kind** on the right.
 2. Check the **orange tint**: that's the shape the program read from your lines.
-   If it's wrong:
+   Messy sketches are cleaned up as they're read (see *Messy sketches* below). If it's wrong:
    - **Crop** (tool 3): drag a box around just the drawing, so notes and smudges are ignored.
    - **Close gaps**: raise it if a line has breaks and the shape doesn't fill.
    - **Ink threshold**: raise it for faint pencil.
@@ -175,6 +242,41 @@ The switches are at the bottom right and in the **View** menu.
     (or double-clicking a tab) is focus mode with both side panels away. Click a settings box's
     title (▾ View, ▾ Dimensions, ▾ Depth maps) to fold it. The layout is remembered between
     sessions; View ▸ Reset layout puts it back.
+
+### Messy sketches
+
+![Messy drawings and what SketchCAD reads from them](docs/messy_demo.png)
+
+(Computer-made test drawings from `tests/messy.py`: top as drawn, middle with Clean up off, bottom on.)
+
+Phone photos of rough pencil sketches are fine. With **Clean up** on `auto` (the default for new
+drawings) the program:
+
+- ignores shadows across the page, smudges, rubbed-out earlier tries, and the ruling of graph or
+  lined paper; if the sheet lies on a darker desk, only the paper is read;
+- turns a line you went over several times into one line down the middle of the strokes;
+- joins breaks: each loose end is carried on to the end it was heading for, round a curve or into a
+  corner. Joins that shape the outline show **dotted violet**, and the note under *Clean up* says
+  what was done. Lines that overshoot a corner don't matter.
+
+`strong` reaches across bigger breaks and looser strokes. `off` reads the ink exactly as drawn;
+projects saved before this existed open with `off`, so their models don't change.
+
+For whatever it gets wrong, touch up the drawing. The photo itself is never changed, everything can
+be undone, and **Clear touch-ups** starts over:
+
+- **Erase** (E): rub out stray lines, notes and construction lines. Shift+wheel sets the size.
+- **Draw line** (B): draw in a missing line or go over a faint one.
+- **Fill / hole** (H): click inside an area to switch it between solid and empty.
+
+Two more helpers:
+
+- **Straighten photo**: a photo taken at an angle squashes the shape. The paper's corners are found
+  for you (or drag the handles there) and the page is flattened to its real proportions, saved as a
+  new picture next to the photo. Dimensions and marks move along. Do it before dimensioning. For a
+  steep angle, pick the paper size instead of *Work it out*.
+- **Ignore coloured marks**: draw in pencil or black, write notes and sizes in red or blue, and only
+  the drawing is read.
 
 ### Depth maps: filigree, engraving and texture
 
@@ -364,6 +466,51 @@ drawn shapes change the model:
 - *Invert* plus *Cut through below* 0.5 cuts them right through (openwork);
 - *Wrap* puts them around a band.
 
+### Stones and settings
+
+**Steps ▸ Add a stone…** (Ctrl+Shift+G) adds a gemstone in its setting from sizes alone, no drawing
+needed. It is a step like any other: it cuts the stone's seat out of the model and adds the metal.
+
+![A six-prong centre stone and flush side stones on the example ring](docs/stones_demo.png)
+
+- **Cuts**: round, oval, princess, emerald, cushion, pear, marquise, cabochon, in any size, with the
+  weight in carats for the gem you pick.
+- **Settings**: *prong* (wires in an open basket with two rails), *bezel* (a wall all round),
+  *flush* (sunk level with the metal) and *beads* (sunk, held by small beads, as in pavé). Wire and
+  wall suit the stone's size unless you type your own.
+- **Stand it on the model's surface** finds the metal under the stone and sets the height. *Angle
+  round the ring* puts it at any o'clock. The step's *Repeat* does the rest: around Y for an
+  eternity band, along a path for a row, mirror X for a pair.
+- The build warns when a seat goes through to the inside or hangs over the edge of the metal.
+- Stones show in the 3D view and in shared 3D views, and are never in the print file or STEP.
+
+Prongs and bezels come out straight, ready to be bent or pushed over the stone by the setter.
+
+### Lettering
+
+**Add lettering…** in the *Depth maps* box puts a line of text on a front, side or top view in any font
+on your computer: raised, engraved or cut through, straight onto the view, round a band, or inside
+it (reading the right way from within). It becomes a depth map, so *Move again* lets you drag it.
+
+### Compare the model with the drawings
+
+**Model ▸ Compare model with drawings** (Ctrl+Shift+M) lays each step's finished body back over every front, side
+and top drawing: green where they agree, red where you drew material the model lacks, blue where
+the model has extra, with the worst difference in mm and where it is. Steps are the overlap of
+their drawings, so this shows which drawing lost out where two of them disagree. It compares each
+step before rounding, hollowing and depth maps.
+
+### Drawing sheets and shared 3D views
+
+- **Print ▸ Drawing sheet…** (Ctrl+D): front, top, right side and 3/4 views with hidden lines, overall sizes and
+  hole diameters. PDF and SVG are drawn to a standard scale on A4 to A2, Letter or Tabloid; DXF is
+  1:1 in mm. Depth maps aren't drawn.
+- **Print ▸ Share 3D view…** (Ctrl+Shift+E): one file to send to someone. *Web page* opens in any modern browser,
+  offline, with touch. *USDZ* is Apple's format for 3D and AR on an iPhone or iPad. *GLB* is for
+  Android, Windows and Blender.
+- **Print ▸ Export STEP with depth maps…** writes the relief as flat facets (thinned to about 20,000; it
+  tells you how closely). The normal STEP export keeps smooth surfaces and leaves depth maps out.
+
 ### Printing
 
 - **Print check** (Print menu or toolbar) looks at the model the way the printer will: whether
@@ -381,6 +528,9 @@ drawn shapes change the model:
   - **Shrinkage**: scales the print up by that % so it comes out true size after casting;
   - **Minimum wall** for the print check (casting usually needs 0.5 to 0.8 mm);
   - **Slicer file**: 3MF (carries its units, so nothing arrives 25.4× too big or small) or STL;
+  - **Printer X, Y, Z**: a part bigger than this is cut into pieces that fit, with holes for
+    **alignment pegs** across each cut; pieces and pegs are separate objects in the 3MF;
+  - **Casting sprue**: a rod of that thickness under the lowest point;
   - the part is put on the plate (lowest point at height 0), centred.
 - 3MF and STL files are one clean, closed mesh, depth-map relief included; slivers left where two
   surfaces just touch are dropped. The mesh follows the true surface within the **STL accuracy**
@@ -451,21 +601,26 @@ If you drew a view mirrored (e.g. a left side view), tick **Mirror left/right**.
 - **STEP** holds the exact surfaces (planes, cylinders, NURBS), with no triangles at all: use it
   for MatrixGold, Rhino, Fusion and the like, or for any further CAD work.
 - **3MF / STL** are cut into triangles within the **STL accuracy** in Model settings (0.01 mm by
-  default, measured in mm everywhere: earlier versions let curved faces come out up to ten times
+  default; a little more on models over about 200 mm, in step with their size; measured in mm everywhere: earlier versions let curved faces come out up to ten times
   coarser than that), which is finer than casting resin or wax printers resolve. Lower the
   accuracy value for an even finer mesh (bigger file).
 
 ### Command line
 
 ```bash
+python -m sketchcad cast sheet.jpg -o ring.stl --height 25    # photos straight to a castable solid
 python -m sketchcad build myring.sketchcad.json -o ring.3mf -o ring.step --check
+python -m sketchcad build myring.sketchcad.json -o sheet.pdf -o view.html --match   # sheet, 3D view, comparison
 python examples/make_ring_example.py examples/ring   # generate the demo drawings above
+python examples/make_stone_ring.py examples/stones     # the ring with stones set in it
 python examples/make_sweeps.py examples/sweeps        # the sweep and repeat examples
 python examples/make_shapes.py examples/shapes        # coil, wave, chain, cuff, leaf, cup, two-rail band, horn
 ```
 
 ## Limits of this first version
 
+- **Drawings to model** makes a mesh (STL, 3MF), not STEP. It reads front, side and top drawings
+  only: anything none of them shows, such as the depth of a stone seat, is a guess you can correct.
 - Views are combined by intersection, so a hollow or groove that no view shows as an outline
   (for example an inside pocket you only drew with dashed hidden lines) won't appear. Sections
   with a revolve axis are the way to get grooves and profiles into round parts.
@@ -487,3 +642,13 @@ python examples/make_shapes.py examples/shapes        # coil, wave, chain, cuff,
 .venv/bin/pip install pytest
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q
 ```
+
+**Browser version** (`web/`): `static/` is the touch interface, `py/bridge.py` what it asks of the
+`sketchcad` package, which runs in Pyodide. `python web/build.py` puts the site together in `web/dist`;
+`python -m http.server -d web/dist` serves it. `node web/test/engine.mjs` runs the Python tests in the
+browser's engine, `node web/test/ui.mjs` uses the interface (needs Playwright). Code meant for both
+versions can't import Qt, start processes or threads, or use a library that has no WebAssembly build.
+
+**Packages** (`packaging/`): `pyinstaller packaging/sketchcad.spec`. `.github/workflows/build.yml` tests and
+packages everything on every pull request, publishes the browser version from `main`, and makes a
+release from a tag such as `v1.2.0`.
